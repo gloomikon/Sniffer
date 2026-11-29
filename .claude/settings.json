@@ -1,0 +1,13 @@
+{
+  "enabledPlugins": {
+    "swiftui@gloomikon-claude-skills": true
+  },
+  "extraKnownMarketplaces": {
+    "gloomikon-claude-skills": {
+      "source": {
+        "source": "github",
+        "repo": "gloomikon/claude-skills"
+      }
+    }
+  }
+}

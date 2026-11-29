@@ -1,0 +1,13 @@
+.DS_Store
+*.xcodeproj/
+build.noindex/
+DerivedData/
+xcuserdata/
+*.xcuserstate
+.env
+*.xcconfig.local
+Config/Secrets.xcconfig
+.claude/settings.local.json
+.claude/worktrees/
+__pycache__/
+build-release.noindex/
