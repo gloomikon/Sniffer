@@ -82,6 +82,72 @@ struct ProxyServerTests {
             #expect(exchange.bytesDown == 9)
         }
     }
+    @Test func headResponseDoesNotCorruptNextResponseOnKeepAlive() async throws {
+        try await withHarness { h in
+            let head = "HEAD http://127.0.0.1:\(h.originPort)/chunked HTTP/1.1\r\nHost: x\r\n\r\n"
+            let next = "GET http://127.0.0.1:\(h.originPort)/two HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+            let response = try await h.send(head + next)
+            let firstHeadEnd = try #require(response.range(of: "\r\n\r\n"))
+            #expect(response[firstHeadEnd.upperBound...].hasPrefix("HTTP/1.1 200"))
+            #expect(response.contains("hello GET /two"))
+        }
+    }
+
+    @Test func http10ClientGetsUnchunkedBodyAndClose() async throws {
+        try await withHarness { h in
+            let response = try await h.send("GET http://127.0.0.1:\(h.originPort)/chunked HTTP/1.0\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
+            #expect(!response.lowercased().contains("transfer-encoding"))
+            #expect(response.lowercased().contains("connection: close"))
+            #expect(response.hasSuffix("chunked body"))
+        }
+    }
+
+    @Test func noContentResponseHasNoBodyFraming() async throws {
+        try await withHarness { h in
+            let response = try await h.send("GET http://127.0.0.1:\(h.originPort)/nocontent HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            #expect(response.hasPrefix("HTTP/1.1 204"))
+            #expect(response.hasSuffix("\r\n\r\n"))
+        }
+    }
+
+    @Test func replacesHostHeaderWithTargetAuthority() async throws {
+        try await withHarness { h in
+            let response = try await h.send("GET http://127.0.0.1:\(h.originPort)/host HTTP/1.1\r\nHost: evil.test\r\nConnection: close\r\n\r\n")
+            #expect(response.contains("host=127.0.0.1:\(h.originPort)"))
+        }
+    }
+
+    @Test func answersExpectContinue() async throws {
+        try await withHarness { h in
+            let response = try await h.send("POST http://127.0.0.1:\(h.originPort)/hello HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi")
+            #expect(response.hasPrefix("HTTP/1.1 100 Continue"))
+            #expect(response.contains("hello POST /hello body=hi"))
+        }
+    }
+
+    @Test func refusesRequestLoopToItself() async throws {
+        try await withHarness { h in
+            let response = try await h.send("GET http://127.0.0.1:\(h.proxyPort)/ HTTP/1.1\r\nHost: x\r\n\r\n")
+            #expect(response.hasPrefix("HTTP/1.1 508"))
+        }
+    }
+
+    @Test func connectToDeadPortFailsTheTunnel() async throws {
+        try await withHarness { h in
+            let deadPort = try await TestServers.unusedPort()
+            let response = try await h.send("CONNECT 127.0.0.1:\(deadPort) HTTP/1.1\r\nHost: x\r\n\r\n")
+            #expect(response.hasPrefix("HTTP/1.1 502"))
+            let exchange = try await h.waitForExchange { if $0.kind == .tunnel, case .failed = $0.state { true } else { false } }
+            #expect(exchange.duration != nil)
+        }
+    }
+
+    @Test func refusesToStartOnBusyPort() async throws {
+        try await withHarness { h in
+            let second = ProxyServer(port: h.originPort) { _ in }
+            await #expect(throws: ProxyServer.StartError.self) { try await second.start() }
+        }
+    }
 }
 
 // MARK: - Harness
@@ -193,6 +259,23 @@ private final class OriginHandler: ChannelInboundHandler {
             body += String(buffer: buffer)
         case .end:
             guard let head else { return }
+            if head.uri == "/chunked" {
+                // No Content-Length: the server pipeline's encoder frames it as chunked.
+                context.write(wrapOutboundOut(.head(HTTPResponseHead(version: .http1_1, status: .ok))), promise: nil)
+                if head.method != .HEAD {
+                    context.write(wrapOutboundOut(.body(.byteBuffer(ByteBuffer(string: "chunked body")))), promise: nil)
+                }
+                context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
+                return
+            }
+            if head.uri == "/nocontent" {
+                context.writeAndFlush(wrapOutboundOut(.head(HTTPResponseHead(version: .http1_1, status: .noContent))), promise: nil)
+                context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
+                return
+            }
+            if head.uri == "/host" {
+                body = "host=" + (head.headers.first(name: "host") ?? "")
+            }
             if head.uri == "/until-close" {
                 let channel = context.channel
                 let response = HTTPResponseHead(version: .http1_0, status: .ok)
@@ -201,7 +284,7 @@ private final class OriginHandler: ChannelInboundHandler {
                 context.writeAndFlush(wrapOutboundOut(.end(nil))).whenComplete { _ in channel.close(promise: nil) }
                 return
             }
-            let text = "hello \(head.method.rawValue) \(head.uri)" + (body.isEmpty ? "" : " body=\(body)")
+            let text = head.uri == "/host" ? body : "hello \(head.method.rawValue) \(head.uri)" + (body.isEmpty ? "" : " body=\(body)")
             var headers = HTTPHeaders()
             headers.add(name: "content-length", value: String(text.utf8.count))
             context.write(wrapOutboundOut(.head(HTTPResponseHead(version: .http1_1, status: .ok, headers: headers))), promise: nil)

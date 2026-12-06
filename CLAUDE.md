@@ -21,16 +21,26 @@ Scope: `docs/features.md`. Implementation plan and milestones: `docs/plan.md`.
 
 ## Build
 
-Not scaffolded yet. When `project.yml` exists:
+```bash
+make generate        # xcodegen generate (project.yml is the source of truth)
+make open            # generate + open in Xcode
+make build           # Debug build into build.noindex
+make core-test       # SnifferCore package tests (swift test) — fast, no Xcode project
+make test            # package tests + app tests (Swift Testing)
+make run             # build + open "build.noindex/Build/Products/Debug/Sniffer Debug.app"
+make install         # Release build, ad-hoc signed, copied to /Applications/Sniffer.app
+```
+
+Raw commands, if needed:
 
 ```bash
-xcodegen generate                                   # `make open` = generate + open in Xcode
-xcodebuild -project Sniffer.xcodeproj -scheme Sniffer -destination 'platform=macOS' \
-  -derivedDataPath build.noindex CODE_SIGNING_ALLOWED=NO build
-xcodebuild -project Sniffer.xcodeproj -scheme Sniffer -destination 'platform=macOS' \
-  -derivedDataPath build.noindex CODE_SIGNING_ALLOWED=NO test   # unit tests (Swift Testing)
-open "build.noindex/Build/Products/Debug/Sniffer Debug.app"
+xcodebuild -project Sniffer.xcodeproj -scheme Sniffer -destination 'platform=macOS' -derivedDataPath build.noindex build
+xcodebuild -project Sniffer.xcodeproj -scheme Sniffer -destination 'platform=macOS' -derivedDataPath build.noindex test
+cd Packages/SnifferCore && swift test
 ```
+
+A hung NIO test blocks `swift test` forever: in automation wrap it, e.g. `perl -e 'alarm 120; exec @ARGV' swift test`.
+Manual check: the app listens on 127.0.0.1:9190 — `curl -x http://127.0.0.1:9190 http://example.com`.
 
 Keep these commands up to date: the `verifier` agent reads them.
 
