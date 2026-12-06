@@ -1,9 +1,13 @@
 import SwiftUI
 
 /// The System Proxy switch. When the helper isn't installed yet, it explains the one admin prompt first.
+/// `.icon` is the toolbar form: an icon button, tinted while the system proxy points to Sniffer.
 struct SystemProxyToggle: View {
+    enum Style { case toggle, icon }
+
     let model: AppModel
     var showsLabel = true
+    var style: Style = .toggle
 
     @State private var confirmingInstall = false
     @State private var showingError = false
@@ -37,12 +41,7 @@ struct SystemProxyToggle: View {
                     }
                 }
             }
-            Toggle(isOn: Binding(get: { proxy.isOn }, set: { _ in flip() })) {
-                Text("System Proxy")
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .labelsHidden(!showsLabel)
+            control
             .disabled(isBusy || !model.capture.isListening)
             .help(helpText)
             .accessibilityLabel("System Proxy")
@@ -54,6 +53,24 @@ struct SystemProxyToggle: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(SetupCopy.helperInstall)
+        }
+    }
+
+    @ViewBuilder
+    private var control: some View {
+        switch style {
+        case .toggle:
+            Toggle(isOn: Binding(get: { proxy.isOn }, set: { _ in flip() })) {
+                Text("System Proxy")
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .labelsHidden(!showsLabel)
+        case .icon:
+            Button(action: flip) {
+                Label("System Proxy", systemImage: proxy.isOn ? "network.badge.shield.half.filled" : "network")
+            }
+            .foregroundStyle(proxy.isOn ? Color.accentColor : Color.primary)
         }
     }
 
