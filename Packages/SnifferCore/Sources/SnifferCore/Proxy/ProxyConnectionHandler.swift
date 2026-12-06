@@ -52,6 +52,8 @@ final class ProxyConnectionHandler {
         /// The request is complete; rules are deciding what to do with it.
         case intercepting(Pending)
         case forwarding(Pending)
+        /// CONNECT received; the decode decision waits for the client to be resolved (bounded).
+        case awaitingClient(HTTPRequestHead, ProxyTarget)
         /// CONNECT received; waiting for the upstream TCP connection.
         case connecting(Exchange)
         /// HTTP handlers are being swapped for the glue or for TLS.
@@ -74,6 +76,12 @@ final class ProxyConnectionHandler {
     /// Bytes that arrived after CONNECT but before the glue or TLS was in place.
     private var bufferedTunnelReads: [NIOAny] = []
     private var client: Client?
+    /// Client resolution was started and has not answered yet.
+    private var clientPending = false
+    /// Fires when a CONNECT has waited `clientWaitLimit` for its client.
+    private var clientWaitTimer: Scheduled<Void>?
+    /// The CONNECT's `.end` part already arrived (while waiting for the client).
+    private var connectEndSeen = false
     private var tlsHandshakeDone = false
     private var tlsFailureRecorded = false
     /// Decoding starts while the decoder is still mid-message: the CONNECT's `.end` part follows the head.
@@ -120,7 +128,7 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
         if client == nil, let port = context.channel.remoteAddress?.port {
             let owner = NIOLoopBound(self, eventLoop: context.eventLoop)
             let loop = context.eventLoop
-            server.resolveClient(sourcePort: port) { client in
+            clientPending = server.resolveClient(sourcePort: port) { client in
                 loop.execute { owner.value.clientResolved(client) }
             }
         }
@@ -137,11 +145,20 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
             context.fireChannelReadComplete()
         }
         self.context = nil
+        clientWaitTimer?.cancel()
+        clientWaitTimer = nil
     }
 
     private func clientResolved(_ client: Client?) {
+        clientPending = false
+        if let client { self.client = client }
+        if case .awaitingClient(let head, let target) = state {
+            clientWaitTimer?.cancel()
+            clientWaitTimer = nil
+            decideTunnel(head, target: target)
+            return
+        }
         guard let client else { return }
-        self.client = client
         switch state {
         case .readingRequest(var pending):
             pending.exchange.client = client
@@ -152,6 +169,11 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
         case .forwarding(var pending):
             pending.exchange.client = client
             state = .forwarding(pending)
+        case .connecting(var exchange):
+            // E.g. the client came after the CONNECT stopped waiting: still show which app it was.
+            exchange.client = client
+            state = .connecting(exchange)
+            server.emit(exchange)
         default:
             break
         }
@@ -159,6 +181,10 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         switch state {
+        case .awaitingClient:
+            // Still HTTP-decoded here; the only part expected is the CONNECT's `.end`.
+            if case .end = unwrapInboundIn(data) { connectEndSeen = true }
+            return
         case .connecting:
             // Still HTTP-decoded here; the only part expected is the CONNECT's `.end`.
             return
@@ -265,12 +291,18 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
         case .connecting(var exchange):
             exchange.state = .failed("Client closed before the tunnel was established")
             finish(exchange)
+        case .awaitingClient(let head, let target):
+            var exchange = tunnelExchange(target, head: head)
+            exchange.state = .failed("Client closed before the tunnel was established")
+            finish(exchange)
         default:
             if tlsOrigin != nil, !tlsHandshakeDone {
                 recordTLSFailure("The client closed the connection during the TLS handshake. It may not trust Sniffer's root certificate.")
             }
         }
         state = .closed
+        clientWaitTimer?.cancel()
+        clientWaitTimer = nil
         upstream?.close(promise: nil)
         upstream = nil
         context.fireChannelInactive()
@@ -373,6 +405,10 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
             pending.exchange.state = .failed(reason)
             finish(pending.exchange)
         case .connecting(var exchange):
+            exchange.state = .failed(reason)
+            finish(exchange)
+        case .awaitingClient(let head, let target):
+            var exchange = tunnelExchange(target, head: head)
             exchange.state = .failed(reason)
             finish(exchange)
         default:
@@ -826,7 +862,29 @@ extension ProxyConnectionHandler {
             respondError(.loopDetected, message: "Refusing to tunnel to Sniffer itself.", context: context)
             return
         }
-        if let authority = server.decodingAuthority(for: target.host),
+        // Decoding by app needs the client. Resolution runs off the event loop; wait for it (bounded by a
+        // timer on the loop, nothing blocks), then decide. Without it the decision is host-only.
+        if clientPending, client == nil, let limit = server.clientWait(for: target.host) {
+            state = .awaitingClient(head, target)
+            let owner = NIOLoopBound(self, eventLoop: context.eventLoop)
+            clientWaitTimer = context.eventLoop.scheduleTask(in: limit) {
+                owner.value.clientWaitExpired()
+            }
+            return
+        }
+        decideTunnel(head, target: target)
+    }
+
+    private func clientWaitExpired() {
+        clientWaitTimer = nil
+        guard case .awaitingClient(let head, let target) = state else { return }
+        decideTunnel(head, target: target)
+    }
+
+    /// Decodes or tunnels with whatever client is known now.
+    private func decideTunnel(_ head: HTTPRequestHead, target: ProxyTarget) {
+        guard let context else { return }
+        if let authority = server.decodingAuthority(for: target.host, client: client),
            let tlsContext = try? authority.serverContext(for: target.host) {
             startDecoding(target, tlsContext: tlsContext, context: context)
         } else {
@@ -837,7 +895,8 @@ extension ProxyConnectionHandler {
     /// Terminates the client's TLS here and serves the requests inside with a fresh handler.
     private func startDecoding(_ target: ProxyTarget, tlsContext: NIOSSLContext, context: ChannelHandlerContext) {
         state = .tunnelReady
-        expectingConnectEnd = true
+        // After waiting for the client the `.end` has already been read; don't swallow the ClientHello instead.
+        expectingConnectEnd = !connectEndSeen
         context.write(wrapOutboundOut(.head(HTTPResponseHead(version: .http1_1, status: .ok))), promise: nil)
         context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
 
@@ -895,7 +954,7 @@ extension ProxyConnectionHandler {
         return "TLS handshake with the client failed: \(error)"
     }
 
-    private func startBlindTunnel(_ target: ProxyTarget, head: HTTPRequestHead, context: ChannelHandlerContext) {
+    private func tunnelExchange(_ target: ProxyTarget, head: HTTPRequestHead) -> Exchange {
         var exchange = Exchange(
             id: server.nextID(),
             kind: .tunnel,
@@ -907,9 +966,13 @@ extension ProxyConnectionHandler {
         )
         exchange.requestHeaders = head.headers.map { Header(name: $0.name, value: $0.value) }
         exchange.client = client
+        return exchange
+    }
+
+    private func startBlindTunnel(_ target: ProxyTarget, head: HTTPRequestHead, context: ChannelHandlerContext) {
+        let exchange = tunnelExchange(target, head: head)
         state = .connecting(exchange)
         server.emit(exchange)
-        let started = exchange
 
         let owner = NIOLoopBound(self, eventLoop: context.eventLoop)
         ClientBootstrap(group: context.eventLoop)
@@ -921,10 +984,10 @@ extension ProxyConnectionHandler {
                 let handler = owner.value
                 switch result {
                 case .success(let peer):
-                    handler.tunnelConnected(peer, exchange: started)
+                    handler.tunnelConnected(peer)
                 case .failure(let error):
-                    guard case .connecting = handler.state else { return }
-                    var failed = started
+                    // The state's copy may have gained the client since the tunnel started.
+                    guard case .connecting(var failed) = handler.state else { return }
                     failed.state = .failed("Could not connect: \(error)")
                     handler.finish(failed)
                     if let context = handler.context {
@@ -934,8 +997,8 @@ extension ProxyConnectionHandler {
             }
     }
 
-    private func tunnelConnected(_ peer: Channel, exchange: Exchange) {
-        guard case .connecting = state, let context else {
+    private func tunnelConnected(_ peer: Channel) {
+        guard case .connecting(let exchange) = state, let context else {
             // The client left first; `channelInactive` already finished the exchange.
             peer.close(promise: nil)
             return
