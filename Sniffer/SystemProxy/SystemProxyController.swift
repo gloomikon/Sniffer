@@ -32,6 +32,15 @@ final class SystemProxyController {
         return false
     }
 
+    /// The value a switch flipped to while the helper applies it. The state keeps its last settled value
+    /// meanwhile, so labels and rows don't change shape (no "Working…" flash) during the short call.
+    private(set) var pendingOn: Bool?
+
+    /// What a switch should show: the requested value while it is being applied.
+    var showsOn: Bool { pendingOn ?? isOn }
+
+    var isBusy: Bool { pendingOn != nil || state == .working || state == .checking }
+
     func refresh() async {
         if await client.needsInstall() {
             state = .needsInstall
@@ -64,7 +73,8 @@ final class SystemProxyController {
     }
 
     func enable(port: Int) async {
-        state = .working
+        pendingOn = true
+        defer { pendingOn = nil }
         do {
             try await client.enable(port: port)
         } catch {
@@ -75,7 +85,8 @@ final class SystemProxyController {
     }
 
     func disable() async {
-        state = .working
+        pendingOn = false
+        defer { pendingOn = nil }
         do {
             try await client.disable()
         } catch {

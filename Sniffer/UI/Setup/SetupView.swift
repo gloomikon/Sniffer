@@ -87,7 +87,7 @@ private struct HelperSection: View {
                     .font(.callout)
                     .foregroundStyle(.orange)
             }
-            if proxy.isOn || proxy.state == .off {
+            if proxy.isOn || proxy.state == .off || proxy.pendingOn != nil {
                 LabeledContent("System proxy") {
                     SystemProxyToggle(model: model, showsLabel: false)
                 }
@@ -116,7 +116,8 @@ private struct HelperSection: View {
         case .off:
             StatusText("Installed · proxy off", color: .green)
         case .on(let port):
-            StatusText("Installed · proxy on, port \(String(port))", color: .green)
+            StatusText("Installed · proxy on", color: .green)
+                .help("Traffic goes to 127.0.0.1:\(String(port))")
         case .failed:
             StatusText("Problem", color: .red)
         }
