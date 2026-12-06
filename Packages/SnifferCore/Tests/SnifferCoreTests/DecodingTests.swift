@@ -66,6 +66,47 @@ struct DecodingTests {
         }
     }
 
+    @Test func clientAppOnTheListIsDecoded() async throws {
+        // curl is outside an app bundle, so its key is its executable path.
+        try await withTLSHarness(policy: DecodePolicy(apps: ["/usr/bin/curl"])) { h in
+            let result = try h.curl(["https://localhost:\(h.tlsOriginPort)/app"], trustSniffer: true)
+            #expect(result.status == 0, "curl: \(result.stderr)")
+            #expect(result.stdout.contains("hello GET /app"))
+            let exchange = try await h.waitForExchange { $0.state == .completed }
+            #expect(exchange.kind == .http)
+            #expect(exchange.client?.decodeKey == "/usr/bin/curl")
+        }
+    }
+
+    @Test func otherClientAppsStayOpaque() async throws {
+        try await withTLSHarness(policy: DecodePolicy(apps: ["com.example.other"])) { h in
+            let result = try h.curl(["https://localhost:\(h.tlsOriginPort)/app"], trustSniffer: false, trustOrigin: true)
+            #expect(result.status == 0, "curl: \(result.stderr)")
+            let exchange = try await h.waitForExchange { $0.kind == .tunnel && $0.state == .completed }
+            #expect(exchange.bytesDown > 0)
+        }
+    }
+
+    @Test func clientTooSlowToResolveFallsBackToATunnel() async throws {
+        // The timer fires long before the process scan answers: decided without the client, so not decoded.
+        let policy = DecodePolicy(apps: ["/usr/bin/curl"])
+        try await withTLSHarness(policy: policy, clientWaitLimit: .nanoseconds(1)) { h in
+            let result = try h.curl(["https://localhost:\(h.tlsOriginPort)/app"], trustSniffer: false, trustOrigin: true)
+            #expect(result.status == 0, "curl: \(result.stderr)")
+            let exchange = try await h.waitForExchange { $0.kind == .tunnel && $0.state == .completed }
+            #expect(exchange.bytesDown > 0)
+        }
+    }
+
+    @Test func excludedHostWinsOverTheClientApp() async throws {
+        let policy = DecodePolicy(apps: ["/usr/bin/curl"], excluded: ["localhost"])
+        try await withTLSHarness(policy: policy) { h in
+            let result = try h.curl(["https://localhost:\(h.tlsOriginPort)/app"], trustSniffer: false, trustOrigin: true)
+            #expect(result.status == 0, "curl: \(result.stderr)")
+            _ = try await h.waitForExchange { $0.kind == .tunnel && $0.state == .completed }
+        }
+    }
+
     @Test func ruleAnswersWithoutTheServer() async throws {
         let rules = FakeInterceptor()
         try await withTLSHarness(interceptor: rules) { h in
@@ -208,6 +249,10 @@ private func makeAuthority() throws -> CertificateAuthority {
 
 private func withTLSHarness(
     decode: Bool = true,
+    /// Decide by this policy (with client resolution on) instead of `decode`.
+    policy: DecodePolicy? = nil,
+    /// A cold resolver scans every process; give a loaded machine room unless a test wants the timeout.
+    clientWaitLimit: TimeAmount = .seconds(5),
     proxyTrustsOrigin: Bool = true,
     interceptor: (any TrafficInterceptor)? = nil,
     _ body: (TLSHarness) async throws -> Void
@@ -234,8 +279,14 @@ private func withTLSHarness(
     let trustRoots: NIOSSLTrustRoots = proxyTrustsOrigin
         ? .certificates([try NIOSSLCertificate(bytes: try originCA.rootDER, format: .der)])
         : .default
-    let proxy = ProxyServer(port: 0, upstreamTrustRoots: trustRoots) { events.add($0) }
-    proxy.setInterception(.init(authority: sniffer, shouldDecode: { _ in decode }, interceptor: interceptor))
+    let proxy = ProxyServer(port: 0, upstreamTrustRoots: trustRoots, resolvesClients: policy != nil) { events.add($0) }
+    if let policy {
+        var interception = ProxyServer.Interception.policy(policy, authority: sniffer, interceptor: interceptor)
+        interception.clientWaitLimit = clientWaitLimit
+        proxy.setInterception(interception)
+    } else {
+        proxy.setInterception(.init(authority: sniffer, shouldDecode: { _, _ in decode }, interceptor: interceptor))
+    }
     try await proxy.start()
 
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sniffer-tests-\(UUID().uuidString)")

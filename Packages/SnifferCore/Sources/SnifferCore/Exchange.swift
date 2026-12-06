@@ -119,4 +119,14 @@ public struct Client: Sendable, Hashable {
         if let device { return "\(device) → \(name)" }
         return name
     }
+
+    /// The app's name without the device, for button text like `Enable all domains from "MyApp"`.
+    public var appName: String { name }
+
+    /// Stable identity for `DecodePolicy.apps`: the bundle identifier when the process lives in an app bundle
+    /// (the same for a simulator app on every simulator), else the executable path.
+    public var decodeKey: String {
+        if let bundleIdentifier, !bundleIdentifier.isEmpty { return bundleIdentifier }
+        return executablePath
+    }
 }

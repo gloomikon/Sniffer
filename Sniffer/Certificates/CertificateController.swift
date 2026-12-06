@@ -134,6 +134,23 @@ final class CertificateController {
         policy.hosts.removeAll { $0.caseInsensitiveCompare(host) == .orderedSame }
     }
 
+    /// Decode every host this app talks to (except excluded ones). A simulator app is keyed by its bundle id,
+    /// so this covers it on every simulator. Applies to new connections.
+    func decode(app client: Client) {
+        guard !isDecoding(app: client) else { return }
+        policy.apps.append(client.decodeKey)
+    }
+
+    func stopDecoding(app client: Client) {
+        let key = client.decodeKey
+        guard policy.apps.contains(key) else { return }
+        policy.apps.removeAll { $0 == key }
+    }
+
+    func isDecoding(app client: Client) -> Bool {
+        policy.decodes(app: client)
+    }
+
     /// Trust is installed from the certificate in memory, written to a private temp folder just for the call:
     /// the PEM in Application Support could have been swapped by another process.
     nonisolated private static func withFreshPEM(_ pem: String, _ work: (URL) throws -> Void) throws {
