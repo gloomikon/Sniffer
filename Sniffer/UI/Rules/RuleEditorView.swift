@@ -59,9 +59,20 @@ struct RuleEditorView: View {
                     LabeledContent("Kind") {
                         HStack(spacing: 6) {
                             KindBadge(kind: draft.kind)
-                            Text(draft.kind == .mapLocal ? "Map Local — answers from a local file; the request never reaches the server." : "Script — JavaScript hooks change the request or the response.")
+                            Text(Self.kindDescription(draft.kind))
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
+                        }
+                    }
+                    if let imported = rule.imported {
+                        LabeledContent("Imported") {
+                            HStack(spacing: 6) {
+                                Badge(text: "IMPORTED", color: .orange)
+                                Text("From \(imported.source). It can't run until you review it.")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                Button("Review…") { onSetEnabled(rule, true) }
+                            }
                         }
                     }
                     if draft.createdBy == .agent {
@@ -74,7 +85,7 @@ struct RuleEditorView: View {
                             }
                         }
                     }
-                    Toggle("On", isOn: Binding(get: { rule.enabled }, set: { onSetEnabled(rule, $0) }))
+                    Toggle("On", isOn: Binding(get: { rule.enabled && !rule.needsReview }, set: { onSetEnabled(rule, $0) }))
                         .disabled(diskConflict)
                         .help(diskConflict ? "Reload or keep your edits first" : "")
                 }
@@ -84,6 +95,10 @@ struct RuleEditorView: View {
                     MapLocalSection(draft: $draft, content: $content, contentURL: rules.contentURL(of: rule))
                 case .script:
                     ScriptSection(rule: rule, source: $content, model: model)
+                case .mapRemote:
+                    MapRemoteSection(draft: $draft)
+                case .block:
+                    BlockSection(draft: $draft)
                 }
             }
             .formStyle(.grouped)
@@ -101,7 +116,7 @@ struct RuleEditorView: View {
                 Button("Save") { save() }
                     .keyboardShortcut("s")
                     .buttonStyle(.borderedProminent)
-                    .disabled(!isDirty || draft.pattern.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(!isDirty || !Self.canSave(draft))
             }
             .padding(10)
         }
@@ -110,7 +125,7 @@ struct RuleEditorView: View {
         }
         .onDisappear {
             // Autosave when switching rules or closing the window.
-            if isDirty, !diskConflict, !draft.pattern.trimmingCharacters(in: .whitespaces).isEmpty { save() }
+            if isDirty, !diskConflict, Self.canSave(draft) { save() }
             if router.editedRuleID == rule.id { router.editedRuleID = nil }
         }
         .onChange(of: isDirty) { _, dirty in
@@ -118,11 +133,11 @@ struct RuleEditorView: View {
         }
         .onChange(of: rule) { _, newValue in
             // Changes from disk (an agent, a text editor) or the sidebar toggle.
-            var incoming = newValue
-            incoming.enabled = base.enabled
+            // Fields the window changes (on/off, review, order, file names after a move) are not edits.
+            let incoming = Self.withLiveFields(newValue, from: base)
             if incoming == base {
-                draft.enabled = newValue.enabled
-                base.enabled = newValue.enabled
+                draft = Self.withLiveFields(draft, from: newValue)
+                base = Self.withLiveFields(base, from: newValue)
             } else if isDirty {
                 diskConflict = true
             } else {
@@ -157,8 +172,8 @@ struct RuleEditorView: View {
     }
 
     private func save() {
-        var toSave = draft
-        toSave.enabled = rule.enabled
+        // On/off, the import review, order and file names follow the live rule, never the draft.
+        var toSave = Self.withLiveFields(draft, from: rule)
         toSave.name = toSave.name.trimmingCharacters(in: .whitespaces).isEmpty ? toSave.pattern : toSave.name
         if toSave.method?.isEmpty == true { toSave.method = nil }
         rules.updateRule(toSave, content: content != savedContent ? content : nil)
@@ -167,6 +182,133 @@ struct RuleEditorView: View {
         draft = toSave
         base = toSave
         savedContent = content
+    }
+}
+
+extension RuleEditorView {
+    /// `rule` with the fields only the Rules window changes taken from `live`.
+    static func withLiveFields(_ rule: Rule, from live: Rule) -> Rule {
+        var copy = rule
+        copy.enabled = live.enabled
+        copy.imported = live.imported
+        copy.order = live.order
+        if copy.kind == .mapLocal, live.kind == .mapLocal { copy.mapLocal?.bodyFile = live.mapLocal?.bodyFile }
+        if copy.kind == .script, live.kind == .script { copy.script = live.script }
+        return copy
+    }
+
+    static func kindDescription(_ kind: RuleKind) -> String {
+        switch kind {
+        case .mapLocal: "Map Local: answers from a local file; the request never reaches the server."
+        case .mapRemote: "Map Remote: sends the request to another server."
+        case .block: "Block: answers with an error or drops the connection; the server isn't contacted."
+        case .script: "Script: JavaScript hooks change the request or the response."
+        }
+    }
+
+    /// Whether the draft can be saved: a pattern, and valid kind settings.
+    static func canSave(_ draft: Rule) -> Bool {
+        guard !draft.pattern.trimmingCharacters(in: .whitespaces).isEmpty else { return false }
+        if draft.kind == .mapRemote {
+            return (try? MapRemote.validate(draft.mapRemote?.destination ?? "")) != nil
+        }
+        return true
+    }
+}
+
+// MARK: - Map Remote
+
+private struct MapRemoteSection: View {
+    @Binding var draft: Rule
+
+    private var config: Binding<MapRemoteConfig> {
+        Binding(get: { draft.mapRemote ?? MapRemoteConfig(destination: "") }, set: { draft.mapRemote = $0 })
+    }
+
+    private var error: String? {
+        do {
+            try MapRemote.validate(config.wrappedValue.destination)
+            return nil
+        } catch {
+            return String(describing: error)
+        }
+    }
+
+    /// A URL the pattern matches, to show what the rule does.
+    private var example: (from: String, to: String)? {
+        guard draft.patternKind == .wildcard else { return nil }
+        var sample = draft.pattern.replacingOccurrences(of: "*", with: "example").replacingOccurrences(of: "?", with: "x")
+        if !sample.contains("://") { sample = "https://" + sample }
+        guard let rewritten = try? MapRemote.apply(config.wrappedValue, to: RuleRequest(method: "GET", url: sample)) else { return nil }
+        return (sample, rewritten.url)
+    }
+
+    var body: some View {
+        Section {
+            LabeledContent("Destination") {
+                TextField("Destination", text: config.destination, prompt: Text("http://localhost:3000"))
+                    .labelsHidden()
+                    .font(.body.monospaced())
+            }
+            Toggle("Keep the request's path", isOn: config.preservePath)
+                .help("On: the request's path follows the destination's path (/api + /v1/me = /api/v1/me). Off: the destination's path replaces it.")
+            Toggle("Keep the request's query", isOn: config.preserveQuery)
+                .help("On: the destination's query items, then the request's. Off: only the destination's query.")
+            if let error {
+                Text(error).font(.callout).foregroundStyle(.red)
+            } else if let example {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(example.from).foregroundStyle(.secondary)
+                    Text("→ \(example.to)")
+                }
+                .font(.callout.monospaced())
+                .textSelection(.enabled)
+            }
+        } header: {
+            Text("Send to")
+        } footer: {
+            Text("Scheme, host and port come from the destination; the Host header follows. Patterns match the URL the app sent, before any script changes it. HTTPS servers need a certificate the Mac trusts.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+// MARK: - Block
+
+private struct BlockSection: View {
+    @Binding var draft: Rule
+
+    private var config: Binding<BlockConfig> {
+        Binding(get: { draft.block ?? BlockConfig() }, set: { draft.block = $0 })
+    }
+
+    var body: some View {
+        Section {
+            Picker("Action", selection: config.action) {
+                Text("Answer with an error status").tag(BlockAction.respond)
+                Text("Drop the connection").tag(BlockAction.drop)
+            }
+            .pickerStyle(.radioGroup)
+            if config.wrappedValue.action == .respond {
+                LabeledContent("Status") {
+                    HStack {
+                        TextField("Status", value: Binding(get: { config.wrappedValue.status },
+                                                          set: { config.wrappedValue.status = min(max($0, 400), 599) }),
+                                  format: .number.grouping(.never))
+                            .labelsHidden()
+                            .frame(width: 80)
+                        Text("400–599, 403 by default").font(.callout).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        } header: {
+            Text("Block")
+        } footer: {
+            Text("The server is never contacted. HTTPS requests are seen only for hosts Sniffer decodes; other HTTPS hosts pass through untouched.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        }
     }
 }
 

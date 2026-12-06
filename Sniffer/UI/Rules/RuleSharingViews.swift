@@ -1,0 +1,383 @@
+import AppKit
+import SnifferRules
+import SwiftUI
+
+// MARK: - Import
+
+/// Import, then review: the archive's summary first; after importing, the review of its rules.
+struct ArchiveImportFlow: View {
+    let request: ArchiveImportRequest
+    let rules: RulesController
+    /// Called when the flow ends; the imported folder (if any) is passed for selection.
+    var onFinish: (RuleFolder?) -> Void
+
+    @State private var imported: RuleFolder?
+
+    init(request: ArchiveImportRequest, rules: RulesController, onFinish: @escaping (RuleFolder?) -> Void) {
+        self.request = request
+        self.rules = rules
+        self.onFinish = onFinish
+    }
+
+    /// For hosts that only need to know when it's over.
+    init(request: ArchiveImportRequest, rules: RulesController, onDone: @escaping () -> Void) {
+        self.init(request: request, rules: rules, onFinish: { _ in onDone() })
+    }
+
+    var body: some View {
+        if let imported {
+            let pending = rules.folders.first { $0.id == imported.id }?.rulesNeedingReview ?? []
+            ImportReviewView(
+                title: "Turn on rules from “\(imported.name)”?",
+                rules: pending,
+                controller: rules,
+                cancelTitle: "Later",
+                done: { onFinish(imported) }
+            )
+        } else {
+            ArchiveImportView(request: request, rules: rules, cancel: { onFinish(nil) }) { folder in
+                if folder.rulesNeedingReview.isEmpty {
+                    onFinish(folder)
+                } else {
+                    imported = folder
+                }
+            }
+        }
+    }
+}
+
+/// What an archive holds, before anything is written. Import adds the folder with every rule off.
+struct ArchiveImportView: View {
+    let request: ArchiveImportRequest
+    let rules: RulesController
+    let cancel: () -> Void
+    let imported: (RuleFolder) -> Void
+
+    @State private var replace = true
+
+    private var contents: RuleArchive.Contents { request.contents }
+    private var earlier: RuleFolder? { rules.folderImported(from: contents) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Import “\(contents.folderName)”?").font(.title3.bold())
+            Text("\(request.url.lastPathComponent) · exported \(contents.exportedAt.formatted(date: .abbreviated, time: .shortened)) · \(contents.rules.count) \(contents.rules.count == 1 ? "rule" : "rules")")
+                .foregroundStyle(.secondary)
+            List(contents.rules) { preview in
+                HStack(spacing: 8) {
+                    KindBadge(kind: preview.rule.kind)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(preview.rule.name).lineLimit(1)
+                        Text(RuleText.match(preview.rule))
+                            .font(.callout.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let target = RuleText.target(preview.rule) {
+                            Text(target).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .listStyle(.bordered)
+            .frame(minHeight: 180)
+            if let earlier {
+                Picker("This archive was imported before as “\(earlier.name)”", selection: $replace) {
+                    Text("Replace “\(earlier.name)” with this version").tag(true)
+                    Text("Add as a new folder").tag(false)
+                }
+                .pickerStyle(.radioGroup)
+            }
+            if !contents.unusedFiles.isEmpty {
+                Text("Ignored files no rule uses: \(contents.unusedFiles.prefix(5).joined(separator: ", "))\(contents.unusedFiles.count > 5 ? "…" : "")")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            Label("Rules arrive switched off. Nothing in the archive runs until you review it and turn rules on.",
+                  systemImage: "lock.shield")
+                .font(.callout)
+            if let failure = rules.failure {
+                Text(failure).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: cancel)
+                    .keyboardShortcut(.cancelAction)
+                Button(earlier != nil && replace ? "Replace" : "Import") {
+                    let target = replace ? earlier : nil
+                    if let folder = rules.importArchive(contents, source: request.url.lastPathComponent, replacing: target) {
+                        imported(folder)
+                    }
+                }
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 560, idealWidth: 620, minHeight: 440, idealHeight: 520)
+    }
+}
+
+// MARK: - Review
+
+/// Everything an imported rule does, with a checkbox per rule. Confirming clears the "Imported"
+/// state of all listed rules and turns on the checked ones.
+struct ImportReviewView: View {
+    let title: String
+    let rules: [Rule]
+    let controller: RulesController
+    var cancelTitle = "Cancel"
+    let done: () -> Void
+
+    @State private var selected: Set<String>
+
+    init(title: String, rules: [Rule], controller: RulesController, cancelTitle: String = "Cancel", done: @escaping () -> Void) {
+        self.title = title
+        self.rules = rules
+        self.controller = controller
+        self.cancelTitle = cancelTitle
+        self.done = done
+        // Rules that run code or send traffic elsewhere are never checked in advance.
+        _selected = State(initialValue: Set(rules.filter {
+            ($0.imported?.enabledInArchive ?? true) && $0.kind != .script && $0.kind != .mapRemote
+        }.map(\.id)))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text(title).font(.title3.bold())
+                Spacer()
+                if rules.count > 1 {
+                    Button(selected.count == rules.count ? "Uncheck All" : "Check All") {
+                        selected = selected.count == rules.count ? [] : Set(rules.map(\.id))
+                    }
+                    .buttonStyle(.link)
+                }
+            }
+            Text("These rules came from \(source). Check what each one does before it changes your traffic: scripts can read and change requests, including tokens and cookies.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    ForEach(rules) { rule in
+                        ReviewedRule(rule: rule, content: controller.content(of: rule), isOn: Binding(
+                            get: { selected.contains(rule.id) },
+                            set: { on in if on { selected.insert(rule.id) } else { selected.remove(rule.id) } }
+                        ))
+                        Divider()
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            HStack {
+                Text("Unchecked rules stay off and keep waiting for review.").font(.callout).foregroundStyle(.secondary)
+                Spacer()
+                Button(cancelTitle, role: .cancel, action: done)
+                    .keyboardShortcut(.cancelAction)
+                Button("Turn On \(selected.count) \(selected.count == 1 ? "Rule" : "Rules")") {
+                    // Only checked rules count as reviewed; the rest keep their Imported badge.
+                    controller.approveImported(rules.filter { selected.contains($0.id) }, enable: selected)
+                    done()
+                }
+                .keyboardShortcut(.defaultAction)
+                .disabled(selected.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 620, idealWidth: 680, minHeight: 520, idealHeight: 640)
+    }
+
+    private var source: String {
+        let sources = Set(rules.compactMap { $0.imported?.source })
+        return sources.count == 1 ? "“\(sources.first!)”" : "an imported archive"
+    }
+}
+
+private struct ReviewedRule: View {
+    let rule: Rule
+    let content: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(isOn: $isOn) {
+                HStack(spacing: 6) {
+                    KindBadge(kind: rule.kind)
+                    Text(rule.name).font(.headline)
+                }
+            }
+            .toggleStyle(.checkbox)
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 3) {
+                GridRow {
+                    Text("Matches").foregroundStyle(.secondary)
+                    Text(RuleText.match(rule)).font(.callout.monospaced()).textSelection(.enabled)
+                }
+                if let target = RuleText.target(rule) {
+                    GridRow {
+                        Text("Does").foregroundStyle(.secondary)
+                        Text(target).textSelection(.enabled)
+                    }
+                }
+            }
+            .font(.callout)
+            if let warning = RuleText.redirectWarning(rule) {
+                Label(warning, systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            let urls = RuleText.urls(in: content)
+            if !urls.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("URLs in the \(rule.kind == .script ? "script" : "body"), requests may be sent there:")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                    ForEach(urls, id: \.self) { Text($0).font(.callout.monospaced()).textSelection(.enabled) }
+                }
+            }
+            if rule.kind == .script || rule.kind == .mapLocal {
+                // Scripts are shown whole: that's the code being approved. Long bodies are cut for display only.
+                let limit = rule.kind == .script ? Int.max : 20_000
+                if content.count > limit {
+                    Text("Showing the first 20,000 of \(content.count) characters of the body.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                CodeTextView(content.isEmpty ? "(empty)" : String(content.prefix(limit)), wrapsLines: true,
+                             accessibilityLabel: rule.kind == .script ? "Script of \(rule.name)" : "Body of \(rule.name)")
+                    .frame(minHeight: rule.kind == .script ? 180 : 90, maxHeight: rule.kind == .script ? 320 : 160)
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
+            }
+        }
+    }
+}
+
+// MARK: - Export
+
+/// What goes into the archive and a warning about secrets in bodies.
+struct ExportFolderSheet: View {
+    let folder: RuleFolder
+    let rules: RulesController
+    let done: () -> Void
+
+    private var bodies: Int { folder.rules.filter { $0.kind == .mapLocal && $0.mapLocal?.bodyFile != nil }.count }
+    private var scripts: Int { folder.rules.filter { $0.kind == .script }.count }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Export “\(folder.name)”").font(.title3.bold())
+            Text("Saves the folder as one .snifferrules file. Send it to a colleague: they open it in Sniffer, review the rules and turn them on.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 4) {
+                ForEach(RuleKind.allCases, id: \.self) { kind in
+                    let count = folder.rules.filter { $0.kind == kind }.count
+                    if count > 0 {
+                        GridRow {
+                            KindBadge(kind: kind)
+                            Text("\(count) \(kind.title) \(count == 1 ? "rule" : "rules")")
+                        }
+                    }
+                }
+            }
+            if bodies + scripts > 0 {
+                Label {
+                    Text("Map Local bodies and scripts go into the file exactly as they are. Bodies copied from captured responses may contain tokens, cookies or personal data. Check them before you send the file.")
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                }
+                .font(.callout)
+            }
+            Text("No captured traffic is included, only the folder's rules and the files they use. On/off states are kept; the receiver still reviews every rule.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if let failure = rules.failure {
+                Text(failure).font(.callout).foregroundStyle(.red).textSelection(.enabled)
+            }
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: done)
+                    .keyboardShortcut(.cancelAction)
+                Button("Export…") { save() }
+                    .keyboardShortcut(.defaultAction)
+                    .disabled(folder.rules.isEmpty)
+            }
+        }
+        .padding(20)
+        .frame(width: 520)
+    }
+
+    private func save() {
+        let panel = NSSavePanel()
+        panel.title = "Export Rules"
+        panel.allowedContentTypes = [.snifferRules]
+        panel.nameFieldStringValue = RuleText.fileName(folder.name) + "." + RuleArchive.fileExtension
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if rules.exportFolder(folder, to: url) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+            done()
+        }
+    }
+}
+
+// MARK: - Text
+
+/// Short descriptions of rules for lists and sheets.
+enum RuleText {
+    /// `GET api.x.com/v1/*` or `Any method api.x.com/*`.
+    static func match(_ rule: Rule) -> String {
+        let method = rule.method.flatMap { $0.isEmpty || $0 == "*" ? nil : $0.uppercased() }
+        let kind = rule.patternKind == .regex ? " (regex)" : ""
+        return "\(method ?? "Any") \(rule.pattern)\(kind)"
+    }
+
+    /// What the rule does beyond matching, in a few words.
+    static func target(_ rule: Rule) -> String? {
+        switch rule.kind {
+        case .mapLocal:
+            let status = rule.mapLocal?.status ?? 200
+            return "Answers \(status) from \(rule.mapLocal?.bodyFile ?? "an empty body"); the server isn't contacted"
+        case .mapRemote:
+            guard let config = rule.mapRemote else { return nil }
+            var extras: [String] = []
+            if !config.preservePath { extras.append("path replaced") }
+            if !config.preserveQuery { extras.append("query dropped") }
+            return "Sends requests to \(config.destination)" + (extras.isEmpty ? "" : " (\(extras.joined(separator: ", ")))")
+        case .block:
+            let config = rule.block ?? BlockConfig()
+            return config.action == .drop ? "Drops the connection" : "Answers \(config.status); the server isn't contacted"
+        case .script:
+            return rule.script.map { "Runs \($0.file)" }
+        }
+    }
+
+    /// For Map Remote: where cookies and Authorization headers will go.
+    static func redirectWarning(_ rule: Rule) -> String? {
+        guard rule.kind == .mapRemote, let destination = rule.mapRemote?.destination else { return nil }
+        let plain = destination.lowercased().hasPrefix("http://")
+        return "Matching requests, with their cookies and Authorization headers, are sent to \(destination)"
+            + (plain ? " over plain HTTP." : ".") + " Turn it on only if you trust that server."
+    }
+
+    /// `http(s)://` URLs written in a script or body.
+    static func urls(in text: String) -> [String] {
+        let pattern = #"https?://[^\s"'`)<>]+"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
+        let range = NSRange(text.startIndex..., in: text)
+        var seen = Set<String>()
+        return regex.matches(in: text, range: range).compactMap { match in
+            Range(match.range, in: text).map { String(text[$0]) }
+        }.filter { seen.insert($0).inserted }
+    }
+
+    /// A folder name usable as a file name.
+    static func fileName(_ name: String) -> String {
+        let cleaned = name.map { "/:\\".contains($0) ? "-" : $0 }
+        let result = String(cleaned).trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: ".")))
+        return result.isEmpty ? "Rules" : result
+    }
+}

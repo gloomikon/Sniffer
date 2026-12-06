@@ -22,7 +22,7 @@ nonisolated final class RulesInterceptor: TrafficInterceptor {
     func update(_ snapshot: RuleSnapshot) {
         let list = snapshot.folders
             .filter(\.enabled)
-            .flatMap { $0.rules.filter(\.enabled) }
+            .flatMap { $0.rules.filter { $0.enabled && !$0.needsReview } }
             .compactMap { try? RuleMatcher(rule: $0) }
         matchers.withLock { $0 = list }
         let agentNames = Self.agentNames(in: snapshot)
@@ -46,6 +46,8 @@ nonisolated final class RulesInterceptor: TrafficInterceptor {
             return .forward(Self.intercepted(changed), responseHooks: hooks, applied: applied)
         case .respond(let response, let applied):
             return .respond(Self.intercepted(response), applied: applied)
+        case .drop(let applied):
+            return .drop(applied: applied)
         }
     }
 
@@ -208,7 +210,12 @@ final class RulesController {
     }
 
     var enabledRuleCount: Int {
-        folders.filter(\.enabled).reduce(0) { $0 + $1.rules.filter(\.enabled).count }
+        folders.filter(\.enabled).reduce(0) { $0 + $1.rules.filter { $0.enabled && !$0.needsReview }.count }
+    }
+
+    /// Rules waiting for review after an import, in all folders.
+    var rulesNeedingReview: Int {
+        folders.reduce(0) { $0 + $1.rulesNeedingReview.count }
     }
 
     // MARK: Edits (errors land in `failure` for the UI)
@@ -247,6 +254,70 @@ final class RulesController {
 
     func deleteRule(_ rule: Rule) {
         attempt { try store?.deleteRule(id: rule.id) }
+    }
+
+    func duplicateRule(_ rule: Rule) -> Rule? {
+        attempt { try store?.duplicateRule(id: rule.id) } ?? nil
+    }
+
+    /// Moves a rule to `folderID` at `index` (end when `nil`); in the same folder it reorders.
+    func moveRule(id: String, toFolder folderID: String, at index: Int?) {
+        attempt { _ = try store?.moveRule(id: id, toFolder: folderID, at: index) }
+    }
+
+    func reorderRules(inFolder folderID: String, _ ids: [String]) {
+        attempt { try store?.reorderRules(inFolder: folderID, ids) }
+    }
+
+    func reorderFolders(_ ids: [String]) {
+        attempt { try store?.reorderFolders(ids) }
+    }
+
+    /// Moves a folder one place up (`-1`) or down (`+1`).
+    func moveFolder(_ folder: RuleFolder, by offset: Int) {
+        var ids = folders.map(\.id)
+        guard let index = ids.firstIndex(of: folder.id), ids.indices.contains(index + offset) else { return }
+        ids.swapAt(index, index + offset)
+        reorderFolders(ids)
+    }
+
+    // MARK: Sharing
+
+    /// Writes a `.snifferrules` archive of the folder to `url`.
+    func exportFolder(_ folder: RuleFolder, to url: URL) -> Bool {
+        attempt {
+            guard let store else { return false }
+            let data = try store.exportFolder(id: folder.id)
+            try data.write(to: url, options: .atomic)
+            return true
+        } ?? false
+    }
+
+    /// Reads and checks an archive without importing it. Large files are refused before they are read.
+    nonisolated static func readArchive(at url: URL) throws -> RuleArchive.Contents {
+        let limits = ZipLimits()
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard size <= limits.maxArchiveBytes else {
+            throw RuleArchive.ArchiveError.invalid("The file is \(size / 1_048_576) MB; rule archives are limited to \(limits.maxArchiveBytes / 1_048_576) MB.")
+        }
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        return try RuleArchive.read(data, limits: limits)
+    }
+
+    /// The folder an earlier import of the same archive made, if any.
+    func folderImported(from contents: RuleArchive.Contents) -> RuleFolder? {
+        store?.folderImported(from: contents)
+    }
+
+    /// Adds (or, with `replacing`, updates) a folder from an archive. Its rules arrive off, awaiting review.
+    @discardableResult
+    func importArchive(_ contents: RuleArchive.Contents, source: String, replacing: RuleFolder? = nil) -> RuleFolder? {
+        attempt { try store?.importArchive(contents, source: source, replacing: replacing?.id) } ?? nil
+    }
+
+    /// Ends the review of imported rules; turns on the ones in `enable`.
+    func approveImported(_ rules: [Rule], enable: Set<String>) {
+        attempt { try store?.approveImportedRules(rules.map(\.id), enable: enable) }
     }
 
     func content(of rule: Rule) -> String {
