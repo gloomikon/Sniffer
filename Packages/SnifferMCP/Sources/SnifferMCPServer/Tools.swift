@@ -198,7 +198,8 @@ enum Tools {
             name: ControlMethod.toggleRule.rawValue,
             title: "Enable or disable a rule",
             description: """
-            Turn a rule on or off. Turning off always works. Turning on is refused unless the owner allowed agents to enable rules \
+            Turn a rule you made (`createdBy: agent`) on or off; the owner's rules are read-only. Turning off always works. \
+            Turning on is refused unless the owner allowed agents to enable rules \
             in Sniffer → Settings (see `agentMayEnableRules` in list_rules); if refused, tell the owner which rule to enable. \
             Returns the rule.
             """,

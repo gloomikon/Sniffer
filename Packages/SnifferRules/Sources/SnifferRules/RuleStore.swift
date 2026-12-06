@@ -565,7 +565,7 @@ public final class RuleStore: Sendable {
     ]
 
     /// A content file must be a plain relative path inside the folder, with no hidden component,
-    /// not a rule or folder file, and with an allowed extension.
+    /// not a rule, folder or archive manifest file, and with an allowed extension.
     private static func checkContentFile(_ path: String, field: String, allowed: Set<String>) throws {
         guard isSafeRelativePath(path) else {
             throw RuleStoreError.invalidRule("\(field) must be a relative path inside the folder: \(path)")
@@ -575,8 +575,9 @@ public final class RuleStore: Sendable {
             throw RuleStoreError.invalidRule("\(field) must not contain hidden names (starting with \".\"): \(path)")
         }
         let lower = path.lowercased()
-        guard !lower.hasSuffix(ruleSuffix), components.last.map({ $0.lowercased() }) != folderMetaFile else {
-            throw RuleStoreError.invalidRule("\(field) must not point to a rule or folder file: \(path)")
+        let last = components.last.map { $0.lowercased() }
+        guard !lower.hasSuffix(ruleSuffix), last != folderMetaFile, last != RuleArchive.manifestFile else {
+            throw RuleStoreError.invalidRule("\(field) must not point to a rule, folder or archive manifest file: \(path)")
         }
         let ext = (lower as NSString).pathExtension
         guard allowed.contains(ext) else {

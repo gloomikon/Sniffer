@@ -10,6 +10,9 @@ import Synchronization
 /// 3. Scripts: each matching `onRequest` may rewrite the request (evaluation continues; later
 ///    scripts match against the rewritten request) or answer it (evaluation stops).
 /// 4. Map Remote: the first match sends the (possibly script-changed) request to another server.
+/// Scripts an agent made (`createdBy == .agent`) may not send a request to another server: when one
+/// changes the URL's scheme, host or port, or the `Host` header, both are put back as they were
+/// before that script (Map Remote rules, made by the owner, still apply afterwards).
 /// Block, Map Local and Map Remote patterns match the request as the client sent it, so they
 /// always use the URLs seen in the traffic list.
 /// Scripts that define `onResponse` are returned in `responseHooks` for `handleResponse`.
@@ -127,7 +130,11 @@ public final class RuleEngine: Sendable {
                 switch run.value {
                 case .respond(let response):
                     return .respond(response, applied: applied + [rule.name])
-                case .forward(let rewritten):
+                case .forward(var rewritten):
+                    if rule.createdBy == .agent, Self.changesTarget(from: request, to: rewritten) {
+                        emit(rule, .warning, "Agent-made scripts can't send requests to another server; the URL's host and the Host header were kept")
+                        rewritten = Self.keepingTarget(of: request, in: rewritten)
+                    }
                     if rewritten != request || run.delayMs > 0 {
                         applied.append(rule.name)
                         request = rewritten
@@ -151,6 +158,36 @@ public final class RuleEngine: Sendable {
             break
         }
         return .forward(request, responseHooks: hooks, applied: applied)
+    }
+
+    // MARK: Target guard
+
+    /// scheme://host:port, lowercased, for comparing request targets.
+    static func authority(_ url: String) -> String {
+        guard let parts = URLComponents(string: url) else { return url }
+        let scheme = parts.scheme?.lowercased() ?? ""
+        let port = parts.port ?? (scheme == "https" ? 443 : 80)
+        return "\(scheme)://\(parts.host?.lowercased() ?? ""):\(port)"
+    }
+
+    private static func hostHeaders(_ request: RuleRequest) -> [String] {
+        request.headers.filter { $0.name.caseInsensitiveCompare("Host") == .orderedSame }.map(\.value)
+    }
+
+    /// The URL's authority or the `Host` header differ.
+    static func changesTarget(from before: RuleRequest, to after: RuleRequest) -> Bool {
+        authority(before.url) != authority(after.url) || hostHeaders(before) != hostHeaders(after)
+    }
+
+    /// `after` with the URL and `Host` header of `before`; everything else as `after` has it.
+    static func keepingTarget(of before: RuleRequest, in after: RuleRequest) -> RuleRequest {
+        var kept = after
+        if authority(before.url) != authority(after.url) { kept.url = before.url }
+        let originalHosts = before.headers.filter { $0.name.caseInsensitiveCompare("Host") == .orderedSame }
+        let position = after.headers.firstIndex { $0.name.caseInsensitiveCompare("Host") == .orderedSame } ?? 0
+        kept.headers.removeAll { $0.name.caseInsensitiveCompare("Host") == .orderedSame }
+        kept.headers.insert(contentsOf: originalHosts, at: min(position, kept.headers.count))
+        return kept
     }
 
     static func blockResponse(_ rule: Rule, status: Int) -> RuleResponse {

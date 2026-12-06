@@ -137,9 +137,11 @@ struct ImportReviewView: View {
         self.controller = controller
         self.cancelTitle = cancelTitle
         self.done = done
-        // Rules that run code or send traffic elsewhere are never checked in advance.
+        // Only Block rules (which can't leak or inject anything) are checked in advance: Map Local
+        // answers can set cookies, redirect or serve pages and scripts, and scripts and Map Remote run
+        // code or send traffic elsewhere.
         _selected = State(initialValue: Set(rules.filter {
-            ($0.imported?.enabledInArchive ?? true) && $0.kind != .script && $0.kind != .mapRemote
+            ($0.imported?.enabledInArchive ?? true) && $0.kind == .block
         }.map(\.id)))
     }
 
@@ -180,7 +182,7 @@ struct ImportReviewView: View {
                     controller.approveImported(rules.filter { selected.contains($0.id) }, enable: selected)
                     done()
                 }
-                .keyboardShortcut(.defaultAction)
+                // No default action: Return must never approve someone else's rules.
                 .disabled(selected.isEmpty)
             }
         }
@@ -219,26 +221,50 @@ private struct ReviewedRule: View {
                         Text(target).textSelection(.enabled)
                     }
                 }
+                if rule.kind == .mapLocal {
+                    let config = rule.mapLocal ?? MapLocalConfig()
+                    GridRow {
+                        Text("Status").foregroundStyle(.secondary)
+                        Text("\(config.status)").font(.callout.monospaced()).textSelection(.enabled)
+                    }
+                    GridRow {
+                        Text("Headers").foregroundStyle(.secondary)
+                        if config.headers.isEmpty {
+                            Text("None").foregroundStyle(.secondary)
+                        } else {
+                            VStack(alignment: .leading, spacing: 1) {
+                                ForEach(Array(config.headers.enumerated()), id: \.offset) { _, header in
+                                    Text("\(header.name): \(header.value)")
+                                        .font(.callout.monospaced())
+                                        .textSelection(.enabled)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                        }
+                    }
+                }
             }
             .font(.callout)
-            if let warning = RuleText.redirectWarning(rule) {
+            ForEach(RuleText.warnings(rule), id: \.self) { warning in
                 Label(warning, systemImage: "exclamationmark.triangle.fill")
                     .font(.callout)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            let urls = RuleText.urls(in: content)
+            let urls = RuleText.urls(in: content + "\n" + RuleText.headerText(rule))
             if !urls.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("URLs in the \(rule.kind == .script ? "script" : "body"), requests may be sent there:")
+                    Text("URLs in the \(rule.kind == .script ? "script" : "headers and body"), requests may be sent there:")
                         .font(.callout)
                         .foregroundStyle(.orange)
                     ForEach(urls, id: \.self) { Text($0).font(.callout.monospaced()).textSelection(.enabled) }
                 }
             }
             if rule.kind == .script || rule.kind == .mapLocal {
-                // Scripts are shown whole: that's the code being approved. Long bodies are cut for display only.
-                let limit = rule.kind == .script ? Int.max : 20_000
+                // Code is shown whole: scripts, and bodies a browser would run (HTML, JavaScript, SVG).
+                // Other long bodies are cut for display only.
+                let showsWhole = rule.kind == .script || RuleText.isActiveContent(rule)
+                let limit = showsWhole ? Int.max : 20_000
                 if content.count > limit {
                     Text("Showing the first 20,000 of \(content.count) characters of the body.")
                         .font(.callout)
@@ -246,7 +272,7 @@ private struct ReviewedRule: View {
                 }
                 CodeTextView(content.isEmpty ? "(empty)" : String(content.prefix(limit)), wrapsLines: true,
                              accessibilityLabel: rule.kind == .script ? "Script of \(rule.name)" : "Body of \(rule.name)")
-                    .frame(minHeight: rule.kind == .script ? 180 : 90, maxHeight: rule.kind == .script ? 320 : 160)
+                    .frame(minHeight: showsWhole ? 180 : 90, maxHeight: showsWhole ? 320 : 160)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
             }
         }
@@ -361,6 +387,42 @@ enum RuleText {
         let plain = destination.lowercased().hasPrefix("http://")
         return "Matching requests, with their cookies and Authorization headers, are sent to \(destination)"
             + (plain ? " over plain HTTP." : ".") + " Turn it on only if you trust that server."
+    }
+
+    /// Everything risky about an imported rule: redirects, cookies, content a browser runs.
+    static func warnings(_ rule: Rule) -> [String] {
+        if let redirect = redirectWarning(rule) { return [redirect] }
+        guard rule.kind == .mapLocal, let config = rule.mapLocal else { return [] }
+        var result: [String] = []
+        if (300...399).contains(config.status), let location = header("Location", in: config) {
+            result.append("Answers with a redirect to \(location): the app or browser follows it.")
+        }
+        let cookies = config.headers.filter { $0.name.caseInsensitiveCompare("Set-Cookie") == .orderedSame }
+        if !cookies.isEmpty {
+            result.append("Sets \(cookies.count == 1 ? "a cookie" : "\(cookies.count) cookies") for the matching site: it can replace your session.")
+        }
+        if isActiveContent(rule) {
+            result.append("Answers with HTML, JavaScript or SVG: a browser or web view runs it as if the real site sent it. Read the whole body below.")
+        }
+        return result
+    }
+
+    /// Map Local answers a browser would execute: HTML, JavaScript or SVG, by Content-Type or body file name.
+    static func isActiveContent(_ rule: Rule) -> Bool {
+        guard rule.kind == .mapLocal, let config = rule.mapLocal else { return false }
+        let type = header("Content-Type", in: config)?.lowercased() ?? ""
+        let byType = ["html", "javascript", "ecmascript", "svg"].contains { type.contains($0) }
+        let ext = ((config.bodyFile ?? "") as NSString).pathExtension.lowercased()
+        return byType || ["html", "htm", "js", "svg"].contains(ext)
+    }
+
+    /// Map Local headers as `Name: value` lines, for URL search.
+    static func headerText(_ rule: Rule) -> String {
+        (rule.mapLocal?.headers ?? []).map { "\($0.name): \($0.value)" }.joined(separator: "\n")
+    }
+
+    private static func header(_ name: String, in config: MapLocalConfig) -> String? {
+        config.headers.first { $0.name.caseInsensitiveCompare(name) == .orderedSame }?.value
     }
 
     /// `http(s)://` URLs written in a script or body.

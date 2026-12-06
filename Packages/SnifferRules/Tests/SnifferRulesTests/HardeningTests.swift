@@ -89,7 +89,7 @@ import Testing
         func mapLocal(_ body: String) -> Rule {
             Rule(name: "M", kind: .mapLocal, pattern: "*", mapLocal: MapLocalConfig(bodyFile: body))
         }
-        for bad in ["run.sh", "x", "other.rule.json", "OTHER.RULE.JSON", "folder.json", "sub/folder.json", ".hidden.json", "sub/.git/x.json", "a/../b.json"] {
+        for bad in ["run.sh", "x", "other.rule.json", "OTHER.RULE.JSON", "folder.json", "sub/folder.json", "manifest.json", "MANIFEST.JSON", "sub/manifest.json", ".hidden.json", "sub/.git/x.json", "a/../b.json"] {
             #expect(throws: RuleStoreError.self, "\(bad)") { try f.store.createRule(mapLocal(bad), inFolder: f.folder.id) }
         }
         for good in ["a.json", "img/b.PNG", "c.bin", "d.yml"] {

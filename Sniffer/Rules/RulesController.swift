@@ -8,8 +8,6 @@ import Synchronization
 nonisolated final class RulesInterceptor: TrafficInterceptor {
     let engine: RuleEngine
     private let matchers = Mutex<[RuleMatcher]>([])
-    /// Names of rules an agent made: those may not send a request to another host.
-    private let agentRuleNames = Mutex<Set<String>>([])
 
     let store: RuleStore
 
@@ -25,8 +23,6 @@ nonisolated final class RulesInterceptor: TrafficInterceptor {
             .flatMap { $0.rules.filter { $0.enabled && !$0.needsReview } }
             .compactMap { try? RuleMatcher(rule: $0) }
         matchers.withLock { $0 = list }
-        let agentNames = Self.agentNames(in: snapshot)
-        agentRuleNames.withLock { $0.formUnion(agentNames) }
     }
 
     func mightIntercept(method: String, url: String) -> Bool {
@@ -37,12 +33,8 @@ nonisolated final class RulesInterceptor: TrafficInterceptor {
 
     func interceptRequest(_ request: InterceptedRequest) async -> RequestDecision {
         switch await engine.handleRequest(Self.ruleRequest(request)) {
-        case .forward(var changed, let hooks, let applied):
-            // An agent-made script can't redirect a request (with its real headers) to another host.
-            if Self.authority(changed.url) != Self.authority(request.url),
-               Self.agentNames(in: store.snapshot).union(agentRuleNames.withLock { $0 }).isDisjoint(with: applied) == false {
-                changed.url = request.url
-            }
+        case .forward(let changed, let hooks, let applied):
+            // Agent-made scripts can't send a request to another server: the engine keeps their target.
             return .forward(Self.intercepted(changed), responseHooks: hooks, applied: applied)
         case .respond(let response, let applied):
             return .respond(Self.intercepted(response), applied: applied)
@@ -60,20 +52,7 @@ nonisolated final class RulesInterceptor: TrafficInterceptor {
         return (Self.intercepted(result), applied)
     }
 
-    /// Names agent-made rules have. The guard keeps every name ever seen, so renaming can't slip past it.
-    static func agentNames(in snapshot: RuleSnapshot) -> Set<String> {
-        Set(snapshot.folders.flatMap(\.rules).filter { $0.createdBy == .agent }.map(\.name))
-    }
-
     // MARK: Conversions
-
-    /// scheme://host:port, lowercased, for comparing request targets.
-    static func authority(_ url: String) -> String {
-        guard let parts = URLComponents(string: url) else { return url }
-        let scheme = parts.scheme?.lowercased() ?? ""
-        let port = parts.port ?? (scheme == "https" ? 443 : 80)
-        return "\(scheme)://\(parts.host?.lowercased() ?? ""):\(port)"
-    }
 
     static func ruleRequest(_ request: InterceptedRequest) -> RuleRequest {
         RuleRequest(
