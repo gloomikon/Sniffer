@@ -117,7 +117,7 @@ struct ExchangeTableView: NSViewRepresentable {
             case .state: 12
             case .id: 34
             case .url: 420
-            case .client: 150
+            case .client: 130
             case .method: 74
             case .status: 62
             case .time: 92
@@ -134,7 +134,8 @@ struct ExchangeTableView: NSViewRepresentable {
             switch self {
             case .state: 12
             case .id, .ssl: 24
-            case .url: 120
+            // URL keeps a readable width: past that the table scrolls sideways instead of crushing it.
+            case .url: 260
             default: 40
             }
         }
@@ -357,11 +358,12 @@ struct ExchangeTableView: NSViewRepresentable {
                 break
             }
             let cell = tableView.makeView(withIdentifier: column.identifier, owner: nil) as? LabelCell
-                ?? LabelCell(identifier: column.identifier, withIcon: column == .client)
+                ?? LabelCell(identifier: column.identifier, withIcon: column == .client || column == .ssl)
             let field = cell.label
             field.textColor = .labelColor
             field.alignment = .left
             field.toolTip = nil
+            cell.toolTip = nil
             switch column {
             case .id:
                 field.font = Self.digitFont
@@ -374,26 +376,30 @@ struct ExchangeTableView: NSViewRepresentable {
             case .client:
                 field.font = Self.monoFont
                 field.stringValue = exchange.client?.listName ?? "–"
-                cell.icon.image = AppIcons.icon(for: exchange.client)
-                if exchange.client == nil { field.textColor = .tertiaryLabelColor }
+                // Unknown client: just the dash, no placeholder icon.
+                cell.icon.image = exchange.client.map { AppIcons.icon(for: $0) }
                 field.toolTip = exchange.client.map { "\($0.listName)\n\($0.executablePath)" }
             case .time:
-                field.font = Self.digitFont
+                field.font = Self.monoFont
                 field.stringValue = ExchangeFormatting.clock(exchange)
             case .duration:
-                field.font = Self.digitFont
+                field.font = Self.monoFont
                 field.alignment = .right
                 field.stringValue = Self.dash(ExchangeFormatting.duration(exchange))
             case .request:
-                field.font = Self.digitFont
+                field.font = Self.monoFont
                 field.stringValue = Self.size(exchange.kind == .tunnel ? exchange.bytesUp : exchange.requestBody.totalSize)
             case .response:
-                field.font = Self.digitFont
+                field.font = Self.monoFont
                 field.stringValue = Self.size(exchange.kind == .tunnel ? exchange.bytesDown : exchange.responseBody.totalSize)
             case .ssl:
-                field.font = Self.textFont
-                field.stringValue = Self.sslMark(exchange)
-                field.toolTip = Self.sslHelp(exchange)
+                // Blank unless HTTPS was decoded: then a small lock.
+                field.stringValue = ""
+                cell.icon.imageScaling = .scaleNone
+                cell.icon.contentTintColor = .secondaryLabelColor
+                cell.icon.image = Self.isDecodedHTTPS(exchange) ? Self.lockImage : nil
+                cell.icon.setAccessibilityLabel(Self.isDecodedHTTPS(exchange) ? "HTTPS decoded" : nil)
+                cell.toolTip = Self.sslHelp(exchange)
             case .comment:
                 field.font = Self.textFont
                 field.stringValue = ""
@@ -412,10 +418,12 @@ struct ExchangeTableView: NSViewRepresentable {
             bytes == 0 ? "–" : ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
         }
 
-        static func sslMark(_ exchange: Exchange) -> String {
-            guard exchange.url.hasPrefix("https://") else { return "–" }
-            return exchange.kind == .http ? "✓" : "–"
+        static func isDecodedHTTPS(_ exchange: Exchange) -> Bool {
+            exchange.url.hasPrefix("https://") && exchange.kind == .http
         }
+
+        static let lockImage: NSImage? = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "HTTPS decoded")?
+            .withSymbolConfiguration(.init(pointSize: 10, weight: .regular))
 
         static func sslHelp(_ exchange: Exchange) -> String? {
             guard exchange.url.hasPrefix("https://") else { return nil }

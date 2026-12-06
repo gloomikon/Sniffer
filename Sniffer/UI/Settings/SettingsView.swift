@@ -33,7 +33,7 @@ private struct GeneralSettings: View {
         Form {
             Section {
                 Toggle(isOn: $settings.autoOverrideSystemProxy) {
-                    Text("Automatically override system proxy when Sniffer starts")
+                    Text("Override macOS Proxy when Sniffer starts")
                     Text(systemProxyNote)
                 }
                 .disabled(model.systemProxy.state == .needsInstall && !settings.autoOverrideSystemProxy)
@@ -65,7 +65,7 @@ private struct GeneralSettings: View {
                 }
                 switch model.capture.status {
                 case .listening(let port):
-                    Text("Listening on 127.0.0.1:\(String(port)). If the system proxy is on, it follows the new port.")
+                    Text("Listening on 127.0.0.1:\(String(port)). If macOS Proxy is overridden, it follows the new port.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 case .stopped:

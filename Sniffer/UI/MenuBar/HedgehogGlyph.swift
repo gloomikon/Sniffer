@@ -12,7 +12,7 @@ nonisolated enum HedgehogGlyph {
             return true
         }
         image.isTemplate = true
-        image.accessibilityDescription = filled ? "Sniffer, system proxy on" : "Sniffer"
+        image.accessibilityDescription = filled ? "Sniffer, macOS proxy overridden" : "Sniffer"
         return image
     }
 

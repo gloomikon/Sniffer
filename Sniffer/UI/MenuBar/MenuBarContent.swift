@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// The menu-bar menu: capture state, system proxy switch, rules, windows, quit.
+/// The menu-bar menu: capture state, the macOS proxy override, rules, windows, quit.
 struct MenuBarContent: View {
     let model: AppModel
     let router: AppRouter
@@ -45,7 +45,10 @@ struct MenuBarContent: View {
         Button("Open Sniffer") { open(WindowID.main) }
         Button("Rules…") { open(WindowID.rules) }
         Button("SSL Proxying List…") { open(WindowID.sslProxyingList) }
-        Button("Simulator Certificates…") { open(WindowID.simulatorCertificates) }
+        Menu("Install Certificate on iOS") {
+            Button("Simulators…") { open(WindowID.simulatorCertificates) }
+        }
+        Button("Welcome to Sniffer…") { open(WindowID.onboarding) }
         SettingsLink { Text("Settings…") }
 
         Divider()
@@ -60,16 +63,16 @@ struct MenuBarContent: View {
         case .needsInstall:
             Button("Install Helper…") { open(WindowID.onboarding) }
         case .checking, .working:
-            Text("System Proxy: working…")
+            Text("Override macOS Proxy: working…")
         case .failed(let message):
-            Text("System Proxy: \(message)")
+            Text("Override macOS Proxy: \(message)")
             Button("Check Again") { Task { await model.systemProxy.refresh() } }
         case .on, .off:
-            Toggle("System Proxy", isOn: Binding(
-                get: { model.systemProxy.isOn },
+            Toggle("Override macOS Proxy", isOn: Binding(
+                get: { model.systemProxy.showsOn },
                 set: { _ in Task { await model.toggleSystemProxy() } }
             ))
-            .disabled(!model.capture.isListening)
+            .disabled(!model.capture.isListening || model.systemProxy.pendingOn != nil)
         }
     }
 
@@ -88,6 +91,6 @@ struct MenuBarLabel: View {
 
     var body: some View {
         Image(nsImage: model.systemProxy.isOn ? Self.on : Self.off)
-            .accessibilityLabel(model.systemProxy.isOn ? "Sniffer, system proxy on" : "Sniffer")
+            .accessibilityLabel(model.systemProxy.isOn ? "Sniffer, macOS proxy overridden" : "Sniffer")
     }
 }

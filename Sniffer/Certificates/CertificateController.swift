@@ -157,6 +157,13 @@ final class CertificateController {
         policy.hosts.removeAll { $0.caseInsensitiveCompare(host) == .orderedSame }
     }
 
+    /// Never decode `host` (added to the Exclude list), whatever app, wildcard or "all domains" setting decodes it.
+    func exclude(host: String) {
+        let host = host.lowercased()
+        guard !policy.isExcluded(host) else { return }
+        policy.excluded.append(host)
+    }
+
     /// Decode every host this app talks to (except excluded ones). A simulator app is keyed by its bundle id,
     /// so this covers it on every simulator. Applies to new connections.
     func decode(app client: Client) {

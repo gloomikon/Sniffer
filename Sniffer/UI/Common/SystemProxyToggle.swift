@@ -1,6 +1,7 @@
 import SwiftUI
 
-/// The System Proxy switch. When the helper isn't installed yet, it explains the one admin prompt first.
+/// The "Override macOS Proxy" switch. When the helper isn't installed yet, it explains the one admin prompt
+/// first; when this build can't install it, it opens the Welcome window, which explains why.
 /// `.icon` is the toolbar form: an icon button, tinted while the system proxy points to Sniffer.
 struct SystemProxyToggle: View {
     enum Style { case toggle, icon }
@@ -11,6 +12,7 @@ struct SystemProxyToggle: View {
 
     @State private var confirmingInstall = false
     @State private var showingError = false
+    @Environment(\.openWindow) private var openWindow
 
     private var proxy: SystemProxyController { model.systemProxy }
 
@@ -26,7 +28,7 @@ struct SystemProxyToggle: View {
                 }
                 .buttonStyle(.borderless)
                 .help(message)
-                .accessibilityLabel("System proxy error")
+                .accessibilityLabel("macOS proxy error")
                 .popover(isPresented: $showingError) {
                     ProxyErrorPopover(message: message) {
                         showingError = false
@@ -38,7 +40,7 @@ struct SystemProxyToggle: View {
             // Not disabled while a flip is applied: dimming it for a split second reads as flicker.
             .disabled(proxy.state == .checking || proxy.state == .working || !model.capture.isListening)
             .help(helpText)
-            .accessibilityLabel("System Proxy")
+            .accessibilityLabel("Override macOS Proxy")
             .accessibilityValue(proxy.showsOn ? "On" : "Off")
             .accessibilityHint(helpText)
         }
@@ -55,14 +57,14 @@ struct SystemProxyToggle: View {
         switch style {
         case .toggle:
             Toggle(isOn: Binding(get: { proxy.showsOn }, set: { _ in flip() })) {
-                Text("System Proxy")
+                Text("Override macOS Proxy")
             }
             .toggleStyle(.switch)
             .controlSize(.small)
             .labelsHidden(!showsLabel)
         case .icon:
             Button(action: flip) {
-                Label("System Proxy", systemImage: proxy.showsOn ? "network.badge.shield.half.filled" : "network")
+                Label("Override macOS Proxy", systemImage: proxy.showsOn ? "network.badge.shield.half.filled" : "network")
             }
             .foregroundStyle(proxy.showsOn ? Color.accentColor : Color.primary)
         }
@@ -71,9 +73,9 @@ struct SystemProxyToggle: View {
     private var helpText: String {
         switch proxy.state {
         case .checking: "Checking the proxy helper…"
-        case .needsInstall: "Route Mac and Simulator traffic through Sniffer. Needs a one-time helper install."
-        case .off: "Route Mac and Simulator traffic through Sniffer"
-        case .on(let port): "The Mac's system proxy points to Sniffer on port \(port)"
+        case .needsInstall: "Override macOS Proxy: route Mac and Simulator traffic through Sniffer. Needs a one-time helper install."
+        case .off: "Override macOS Proxy: route Mac and Simulator traffic through Sniffer"
+        case .on(let port): "macOS Proxy overridden: Mac and Simulator traffic goes to Sniffer on port \(port)"
         case .working: "Working…"
         case .failed(let message): message
         }
@@ -82,7 +84,13 @@ struct SystemProxyToggle: View {
     private func flip() {
         guard proxy.pendingOn == nil else { return }
         if proxy.state == .needsInstall {
-            confirmingInstall = true
+            if HelperInstaller.canInstall {
+                confirmingInstall = true
+            } else {
+                // This build can't install the helper (e.g. a Debug build): the Welcome window says what to do.
+                openWindow(id: WindowID.onboarding)
+                NSApp.activate()
+            }
             return
         }
         Task { await model.toggleSystemProxy() }
@@ -104,7 +112,7 @@ private struct ProxyErrorPopover: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("System proxy problem").font(.headline)
+            Text("macOS proxy problem").font(.headline)
             Text(message)
                 .font(.callout)
                 .textSelection(.enabled)
@@ -123,27 +131,12 @@ private extension View {
     }
 }
 
-/// Explanations shared by the toggle, the Setup window and the first-run sheet.
+/// The helper install explanation, shown before the admin password prompt.
 enum SetupCopy {
     static let helperInstall = """
     Sniffer installs a small helper that turns the Mac's system proxy on and off. \
     macOS asks for your administrator password once; after that the switch works without prompts. \
     Your current proxy settings are saved and put back when you turn the switch off, quit Sniffer, or if it crashes.
-    """
-
-    static let certificate = """
-    Sniffer made this root certificate on this Mac to read HTTPS traffic of the domains you choose. \
-    Its private key is stored in your login Keychain and never leaves this Mac.
-    """
-
-    static let simulator = """
-    Simulator apps go through the Mac's proxy, but they trust only their own certificate store. \
-    Install the certificate once per simulator to decode its HTTPS traffic.
-    """
-
-    static let decoding = """
-    Sniffer decodes HTTPS only for the domains listed here; everything else passes through encrypted. \
-    Excluded domains (Apple services that pin their certificates) are never decoded.
     """
 }
 

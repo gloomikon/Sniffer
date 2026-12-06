@@ -55,7 +55,7 @@ struct OnboardingView: View {
             .padding(.horizontal, 28)
 
             Toggle(isOn: $overrideAtLaunch) {
-                Text("Turn on the system proxy every time Sniffer starts")
+                Text("Override macOS Proxy every time Sniffer starts")
                 Text("Change it later in Settings → General.")
             }
             .toggleStyle(.checkbox)
@@ -126,7 +126,7 @@ struct OnboardingView: View {
                             Text("Installing…")
                         }
                     } else {
-                        Text(failure == nil ? "Install & Start" : "Try Again")
+                        Text(failure != nil ? "Try Again" : HelperInstaller.canInstall ? "Install & Start" : "Install Certificates")
                     }
                 }
                 .keyboardShortcut(.defaultAction)
@@ -142,15 +142,14 @@ struct OnboardingView: View {
     private var proxyRow: some View {
         ChecklistRow(
             state: proxyRowState,
-            title: "Override the system proxy",
+            title: "Override macOS Proxy",
             detail: proxyDetail,
             error: failedStep == .proxy ? failure : nil
         ) {
             if !HelperInstaller.canInstall, proxy.state == .needsInstall || isHelperFailure {
-                Text("Run `make install`")
-                    .font(.callout.monospaced())
-                    .foregroundStyle(.orange)
-                    .help("Debug builds can't install the helper. Run make install and open /Applications/Sniffer.app.")
+                Button("Copy Command") { Pasteboard.copy("make install") }
+                    .help("Copies \"make install\". Run it in the Sniffer folder, then open /Applications/Sniffer.app.")
+                    .accessibilityHint("Copies make install to the clipboard")
             }
         }
     }
@@ -226,10 +225,31 @@ struct OnboardingView: View {
             error: failedStep == .mac ? failure : nil
         ) {
             if !certificates.trustedOnMac {
-                Button("Trust on this Mac…") { Task { await trustOnMac() } }
-                    .disabled(running || certificates.status != .ready || certificates.busy.contains("mac"))
-                    .accessibilityHint("macOS asks for your password")
+                VStack(alignment: .trailing, spacing: 3) {
+                    Button("Trust on this Mac…") { Task { await trustOnMac() } }
+                        .disabled(trustUnavailableReason != nil)
+                        .accessibilityHint(trustUnavailableReason ?? "macOS asks for your password")
+                    if let reason = trustUnavailableReason {
+                        Text(reason)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                            .frame(maxWidth: 150, alignment: .trailing)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
+        }
+    }
+
+    /// Why "Trust on this Mac…" can't be clicked right now; `nil` when it can.
+    private var trustUnavailableReason: String? {
+        if certificates.busy.contains("mac") { return "Waiting for macOS…" }
+        if running { return "Wait for setup to finish." }
+        switch certificates.status {
+        case .loading: return "The certificate is still loading."
+        case .failed: return "The certificate couldn't be loaded."
+        case .ready: return nil
         }
     }
 
@@ -281,7 +301,7 @@ struct OnboardingView: View {
         if let error = certificates.lastError { return fail(.simulators, error) }
 
         router.onboardingSeen = true
-        // In a Debug build the helper step can't run: keep the window open so "Run make install" stays visible.
+        // In a Debug build the helper step can't run: keep the window open so "Copy Command" stays visible.
         finished = proxy.isOn
     }
 
