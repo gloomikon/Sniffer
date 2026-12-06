@@ -4,10 +4,12 @@ import SwiftUI
 
 /// The request list: an NSTableView, because it stays smooth with tens of thousands of rows that update
 /// ten times a second. Only visible cells are built; reloads keep the selection and follow the tail.
+/// Columns: state dot, #, URL, Client, Method, Status, Time, Duration, Request, Response, SSL, Edited, Comment.
 struct ExchangeTableView: NSViewRepresentable {
     let rows: [Exchange]
     let generation: Int
-    let showsRules: Bool
+    /// Select the newest request whenever one arrives.
+    let autoSelect: Bool
     @Binding var selection: Exchange.ID?
     let actions: ExchangeActions
 
@@ -20,24 +22,27 @@ struct ExchangeTableView: NSViewRepresentable {
         table.allowsMultipleSelection = false
         table.allowsColumnReordering = true
         table.allowsColumnResizing = true
-        // Only Path has the autoresizing mask, so it alone absorbs width changes.
+        table.gridStyleMask = []
+        // Only URL has the autoresizing mask, so it alone absorbs width changes and the table always fills.
         table.columnAutoresizingStyle = .sequentialColumnAutoresizingStyle
-        table.rowHeight = 20
-        table.intercellSpacing = NSSize(width: 6, height: 0)
+        table.rowHeight = 24
+        table.intercellSpacing = NSSize(width: 8, height: 0)
         table.setAccessibilityLabel("Requests")
         for column in Column.allCases {
             let tableColumn = NSTableColumn(identifier: column.identifier)
             tableColumn.title = column.title
             tableColumn.width = column.width
             tableColumn.minWidth = column.minWidth
-            tableColumn.headerCell.alignment = column.alignment
-            tableColumn.resizingMask = column == .path ? [.autoresizingMask, .userResizingMask] : .userResizingMask
+            if column == .state { tableColumn.maxWidth = 16 }
+            tableColumn.headerCell.alignment = column.headerAlignment
+            tableColumn.resizingMask = column == .url ? [.autoresizingMask, .userResizingMask] : .userResizingMask
+            tableColumn.headerToolTip = column.help
             if column.isSortable {
                 tableColumn.sortDescriptorPrototype = NSSortDescriptor(key: column.rawValue, ascending: true)
             }
             table.addTableColumn(tableColumn)
         }
-        table.autosaveName = "ExchangeTable.v2"
+        table.autosaveName = "ExchangeTable.v3"
         table.autosaveTableColumns = true
         table.dataSource = context.coordinator
         table.delegate = context.coordinator
@@ -68,63 +73,85 @@ struct ExchangeTableView: NSViewRepresentable {
     }
 
     enum Column: String, CaseIterable {
-        case id, client, method, host, path, status, time, duration, size, rules
+        case state, id, url, client, method, status, time, duration, request, response, ssl, edited, comment
 
         var identifier: NSUserInterfaceItemIdentifier { NSUserInterfaceItemIdentifier(rawValue) }
 
         var title: String {
             switch self {
+            case .state: ""
             case .id: "#"
+            case .url: "URL"
             case .client: "Client"
             case .method: "Method"
-            case .host: "Host"
-            case .path: "Path"
             case .status: "Status"
             case .time: "Time"
             case .duration: "Duration"
-            case .size: "Size"
-            case .rules: "Rules"
+            case .request: "Request"
+            case .response: "Response"
+            case .ssl: "SSL"
+            case .edited: "Edited"
+            case .comment: "Comment"
+            }
+        }
+
+        /// Header menu name (the state column has no title).
+        var menuTitle: String { self == .state ? "State" : title }
+
+        var help: String? {
+            switch self {
+            case .state: "Green: done. Orange: in progress. Red: failed."
+            case .request: "Request body size (bytes sent for encrypted tunnels)"
+            case .response: "Response body size (bytes received for encrypted tunnels)"
+            case .ssl: "HTTPS decoded by Sniffer"
+            case .edited: "Rules that changed or answered the request"
+            default: nil
             }
         }
 
         var width: CGFloat {
             switch self {
-            case .id: 44
+            case .state: 12
+            case .id: 34
+            case .url: 420
             case .client: 150
-            case .method: 62
-            case .host: 190
-            case .path: 320
-            case .status: 56
+            case .method: 74
+            case .status: 62
             case .time: 92
-            case .duration: 66
-            case .size: 66
-            case .rules: 120
+            case .duration: 64
+            case .request: 64
+            case .response: 70
+            case .ssl: 34
+            case .edited: 70
+            case .comment: 80
             }
         }
 
         var minWidth: CGFloat {
             switch self {
-            case .id, .method, .status: 36
-            default: 50
+            case .state: 12
+            case .id, .ssl: 24
+            case .url: 120
+            default: 40
             }
         }
 
         var isSortable: Bool {
             switch self {
-            case .id, .method, .host, .status, .duration, .size: true
-            default: false
+            case .state, .ssl, .edited, .comment: false
+            default: true
             }
         }
 
-        /// Hidden until the user turns them on from the header menu, so the table fits narrow windows.
-        static let hiddenByDefault: Set<Column> = [.client, .time, .duration]
-
-        var alignment: NSTextAlignment {
+        var headerAlignment: NSTextAlignment {
             switch self {
-            case .id, .duration, .size: .right
+            case .id, .duration: .right
             default: .left
             }
         }
+
+        /// Can't be hidden from the header menu.
+        var isFixed: Bool { self == .state || self == .id || self == .url }
     }
 
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
@@ -136,13 +163,13 @@ struct ExchangeTableView: NSViewRepresentable {
         private var generation = -1
         private var updatingSelection = false
         private var applyScheduled = false
-        private var showsRules = false
+        private var newestID = 0
 
-        private static let hiddenKey = "ExchangeTable.hiddenColumns"
+        private static let hiddenKey = "ExchangeTable.v3.hiddenColumns"
 
-        private let monoFont = NSFont.monospacedSystemFont(ofSize: NSFont.smallSystemFontSize + 0.5, weight: .regular)
-        private let digitFont = NSFont.monospacedDigitSystemFont(ofSize: NSFont.smallSystemFontSize + 0.5, weight: .regular)
-        private let textFont = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize + 0.5)
+        static let monoFont = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        static let digitFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        static let textFont = NSFont.systemFont(ofSize: 12)
 
         init(_ parent: ExchangeTableView) {
             self.parent = parent
@@ -152,7 +179,7 @@ struct ExchangeTableView: NSViewRepresentable {
 
         private var userHidden: Set<Column> {
             get {
-                guard let saved = UserDefaults.standard.stringArray(forKey: Self.hiddenKey) else { return Column.hiddenByDefault }
+                guard let saved = UserDefaults.standard.stringArray(forKey: Self.hiddenKey) else { return [] }
                 return Set(saved.compactMap(Column.init(rawValue:)))
             }
             set { UserDefaults.standard.set(newValue.map(\.rawValue), forKey: Self.hiddenKey) }
@@ -162,9 +189,19 @@ struct ExchangeTableView: NSViewRepresentable {
             guard let table else { return }
             let hidden = userHidden
             for column in Column.allCases {
-                let isHidden = hidden.contains(column) || (column == .rules && !showsRules)
-                table.tableColumn(withIdentifier: column.identifier)?.isHidden = isHidden
+                table.tableColumn(withIdentifier: column.identifier)?.isHidden = hidden.contains(column)
             }
+            fitURLColumn()
+        }
+
+        /// Showing or hiding a column doesn't trigger autoresizing: give URL whatever width is left.
+        private func fitURLColumn() {
+            guard let table, let url = table.tableColumn(withIdentifier: Column.url.identifier),
+                  let width = table.enclosingScrollView?.contentView.bounds.width, width > 0 else { return }
+            let visible = table.tableColumns.filter { !$0.isHidden }
+            let others = visible.filter { $0 !== url }.reduce(0) { $0 + $1.width }
+            let spacing = table.intercellSpacing.width * CGFloat(visible.count)
+            url.width = max(url.minWidth, width - others - spacing)
         }
 
         private func toggleColumn(_ column: Column) {
@@ -190,10 +227,6 @@ struct ExchangeTableView: NSViewRepresentable {
         func apply(_ view: ExchangeTableView, force: Bool) {
             parent = view
             guard let table else { return }
-            if view.showsRules != showsRules {
-                showsRules = view.showsRules
-                applyColumnVisibility()
-            }
             if force || view.generation != generation {
                 generation = view.generation
                 source = view.rows
@@ -213,30 +246,45 @@ struct ExchangeTableView: NSViewRepresentable {
             table.reloadData()
             syncSelection(scroll: false)
             updatingSelection = false
-            // Follow new traffic only in arrival order and when the list was already scrolled to the end.
-            if wasAtBottom, !rows.isEmpty, followsTail(table.sortDescriptors) {
+            let newest = source.last?.id ?? 0
+            // Ids restart at 1 when the proxy restarts (port change) or after a clear.
+            if newest < newestID { newestID = newest }
+            if parent.autoSelect, newest > newestID, let index = rows.firstIndex(where: { $0.id == newest }) {
+                // Auto Select: jump to the request that just arrived.
+                table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+                table.scrollRowToVisible(index)
+                let binding = parent.$selection
+                DispatchQueue.main.async { binding.wrappedValue = newest }
+            } else if wasAtBottom, !rows.isEmpty, followsTail(table.sortDescriptors) {
+                // Follow new traffic only in arrival order and when the list was already scrolled to the end.
                 table.scrollRowToVisible(rows.count - 1)
             }
+            newestID = newest
         }
 
         private func followsTail(_ descriptors: [NSSortDescriptor]) -> Bool {
             guard let first = descriptors.first else { return true }
-            return first.key == Column.id.rawValue && first.ascending
+            return (first.key == Column.id.rawValue || first.key == Column.time.rawValue) && first.ascending
         }
 
         private func sorted(_ rows: [Exchange], by descriptors: [NSSortDescriptor]) -> [Exchange] {
             guard let descriptor = descriptors.first, let key = descriptor.key, let column = Column(rawValue: key) else { return rows }
             let ascending = descriptor.ascending
+            // Keys are built once per row, not inside the comparator (string keys made sorting 20k rows take 70 ms).
             func ordered<T: Comparable>(_ value: (Exchange) -> T) -> [Exchange] {
-                rows.sorted { ascending ? value($0) < value($1) : value($0) > value($1) }
+                let keyed = rows.map { (key: value($0), row: $0) }
+                return keyed.sorted { ascending ? $0.key < $1.key : $0.key > $1.key }.map(\.row)
             }
             switch column {
             case .id: return ascending ? rows.sorted { $0.id < $1.id } : rows.sorted { $0.id > $1.id }
+            case .url: return ordered { $0.url }
+            case .client: return ordered { $0.client?.listName ?? "" }
             case .method: return ordered { $0.method }
-            case .host: return ordered { $0.host }
             case .status: return ordered { $0.statusCode ?? -1 }
+            case .time: return ordered { $0.startedAt }
             case .duration: return ordered { $0.duration ?? -1 }
-            case .size: return ordered { $0.kind == .tunnel ? $0.bytesDown : $0.responseBody.totalSize }
+            case .request: return ordered { $0.kind == .tunnel ? $0.bytesUp : $0.requestBody.totalSize }
+            case .response: return ordered { $0.kind == .tunnel ? $0.bytesDown : $0.responseBody.totalSize }
             default: return rows
             }
         }
@@ -282,80 +330,128 @@ struct ExchangeTableView: NSViewRepresentable {
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
             guard let tableColumn, let column = Column(rawValue: tableColumn.identifier.rawValue), rows.indices.contains(row) else { return nil }
             let exchange = rows[row]
-            if column == .rules {
+            switch column {
+            case .state:
+                let cell = tableView.makeView(withIdentifier: column.identifier, owner: nil) as? DotCell ?? DotCell(identifier: column.identifier)
+                cell.color = Self.stateColor(exchange)
+                cell.setAccessibilityLabel(Self.stateName(exchange))
+                return cell
+            case .method, .status:
+                let cell = tableView.makeView(withIdentifier: column.identifier, owner: nil) as? BadgeCell ?? BadgeCell(identifier: column.identifier)
+                if column == .method {
+                    cell.set(text: exchange.method, tone: .neutral)
+                } else {
+                    let (text, tone) = Self.statusBadge(exchange)
+                    cell.set(text: text, tone: tone)
+                }
+                return cell
+            case .edited:
                 let cell = tableView.makeView(withIdentifier: column.identifier, owner: nil) as? RuleBadgeCell ?? RuleBadgeCell(identifier: column.identifier)
                 cell.set(rules: exchange.appliedRules)
                 return cell
-            }
-            let cell = tableView.makeView(withIdentifier: column.identifier, owner: nil) as? LabelCell ?? LabelCell(identifier: column.identifier, alignment: column.alignment)
-            let field = cell.label
-            field.textColor = .labelColor
-            switch column {
-            case .id:
-                field.font = digitFont
-                field.stringValue = String(exchange.id)
-                field.textColor = .secondaryLabelColor
-            case .client:
-                field.font = textFont
-                field.stringValue = exchange.client?.displayName ?? "—"
-                if exchange.client == nil { field.textColor = .tertiaryLabelColor }
-            case .method:
-                field.font = monoFont
-                field.stringValue = exchange.method
-                field.textColor = Self.methodColor(exchange.method)
-            case .host:
-                field.font = textFont
-                field.stringValue = exchange.port == 80 || exchange.port == 443 ? exchange.host : "\(exchange.host):\(exchange.port)"
-            case .path:
-                field.font = monoFont
-                field.stringValue = exchange.kind == .tunnel ? Self.tunnelNote(exchange) : ExchangeFormatting.path(exchange)
-                if exchange.kind == .tunnel { field.textColor = .secondaryLabelColor }
-            case .status:
-                field.font = digitFont
-                field.stringValue = ExchangeFormatting.status(exchange)
-                field.textColor = Self.statusColor(exchange)
-            case .time:
-                field.font = digitFont
-                field.stringValue = ExchangeFormatting.clock(exchange)
-                field.textColor = .secondaryLabelColor
-            case .duration:
-                field.font = digitFont
-                field.stringValue = ExchangeFormatting.duration(exchange)
-            case .size:
-                field.font = digitFont
-                field.stringValue = ExchangeFormatting.size(exchange)
-            case .rules:
+            default:
                 break
             }
-            field.toolTip = column == .path || column == .host ? exchange.url : nil
+            let cell = tableView.makeView(withIdentifier: column.identifier, owner: nil) as? LabelCell
+                ?? LabelCell(identifier: column.identifier, withIcon: column == .client)
+            let field = cell.label
+            field.textColor = .labelColor
+            field.alignment = .left
+            field.toolTip = nil
+            switch column {
+            case .id:
+                field.font = Self.digitFont
+                field.alignment = .right
+                field.stringValue = String(exchange.id)
+            case .url:
+                field.font = Self.monoFont
+                field.stringValue = exchange.url
+                field.toolTip = exchange.url
+            case .client:
+                field.font = Self.monoFont
+                field.stringValue = exchange.client?.listName ?? "–"
+                cell.icon.image = AppIcons.icon(for: exchange.client)
+                if exchange.client == nil { field.textColor = .tertiaryLabelColor }
+                field.toolTip = exchange.client.map { "\($0.listName)\n\($0.executablePath)" }
+            case .time:
+                field.font = Self.digitFont
+                field.stringValue = ExchangeFormatting.clock(exchange)
+            case .duration:
+                field.font = Self.digitFont
+                field.alignment = .right
+                field.stringValue = Self.dash(ExchangeFormatting.duration(exchange))
+            case .request:
+                field.font = Self.digitFont
+                field.stringValue = Self.size(exchange.kind == .tunnel ? exchange.bytesUp : exchange.requestBody.totalSize)
+            case .response:
+                field.font = Self.digitFont
+                field.stringValue = Self.size(exchange.kind == .tunnel ? exchange.bytesDown : exchange.responseBody.totalSize)
+            case .ssl:
+                field.font = Self.textFont
+                field.stringValue = Self.sslMark(exchange)
+                field.toolTip = Self.sslHelp(exchange)
+            case .comment:
+                field.font = Self.textFont
+                field.stringValue = ""
+            default:
+                break
+            }
+            if field.stringValue == "–" { field.textColor = .tertiaryLabelColor }
             return cell
         }
 
-        static func tunnelNote(_ exchange: Exchange) -> String {
-            if case .failed = exchange.state { return "HTTPS failed" }
-            return "HTTPS not decoded"
+        // MARK: Formatting
+
+        static func dash(_ text: String) -> String { text.isEmpty ? "–" : text }
+
+        static func size(_ bytes: Int) -> String {
+            bytes == 0 ? "–" : ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
         }
 
-        static func methodColor(_ method: String) -> NSColor {
-            switch method {
-            case "GET": .systemTeal
-            case "POST": .systemOrange
-            case "PUT", "PATCH": .systemPurple
-            case "DELETE": .systemRed
-            case "CONNECT": .secondaryLabelColor
-            default: .labelColor
+        static func sslMark(_ exchange: Exchange) -> String {
+            guard exchange.url.hasPrefix("https://") else { return "–" }
+            return exchange.kind == .http ? "✓" : "–"
+        }
+
+        static func sslHelp(_ exchange: Exchange) -> String? {
+            guard exchange.url.hasPrefix("https://") else { return nil }
+            return exchange.kind == .http ? "HTTPS decoded" : "HTTPS not decoded"
+        }
+
+        static func stateColor(_ exchange: Exchange) -> NSColor {
+            switch exchange.state {
+            case .active: .systemOrange
+            case .completed: .systemGreen
+            case .failed: .systemRed
+            }
+        }
+
+        static func stateName(_ exchange: Exchange) -> String {
+            switch exchange.state {
+            case .active: "In progress"
+            case .completed: "Done"
+            case .failed: "Failed"
+            }
+        }
+
+        /// "200" green, "404" red, "Active" orange; encrypted tunnels show 200 once the server answered CONNECT.
+        static func statusBadge(_ exchange: Exchange) -> (String, BadgeCell.Tone) {
+            if case .failed = exchange.state, exchange.statusCode == nil { return ("Failed", .red) }
+            if exchange.kind == .tunnel {
+                if case .failed = exchange.state { return ("Failed", .red) }
+                return exchange.state == .active ? ("Active", .orange) : ("200", .green)
+            }
+            guard let code = exchange.statusCode else { return ("Active", .orange) }
+            switch code {
+            case 400...: return (String(code), .red)
+            case 300..<400: return (String(code), .neutral)
+            case 100..<200: return (String(code), .neutral)
+            default: return (String(code), .green)
             }
         }
 
         static func statusColor(_ exchange: Exchange) -> NSColor {
-            if case .failed = exchange.state { return .systemRed }
-            guard let code = exchange.statusCode else { return .secondaryLabelColor }
-            switch code {
-            case 500...: return .systemRed
-            case 400..<500: return .systemOrange
-            case 300..<400: return .secondaryLabelColor
-            default: return .systemGreen
-            }
+            statusBadge(exchange).1.foreground
         }
 
         // MARK: Context menu
@@ -364,8 +460,8 @@ struct ExchangeTableView: NSViewRepresentable {
             menu.removeAllItems()
             if menu === headerMenu {
                 let hidden = userHidden
-                for column in Column.allCases where column != .id {
-                    let item = ClosureMenuItem(column.title) { [weak self] in self?.toggleColumn(column) }
+                for column in Column.allCases where !column.isFixed {
+                    let item = ClosureMenuItem(column.menuTitle) { [weak self] in self?.toggleColumn(column) }
                     item.state = hidden.contains(column) ? .off : .on
                     menu.addItem(item)
                 }
@@ -395,26 +491,125 @@ final class ExchangeNSTableView: NSTableView {
     }
 }
 
+/// Text, optionally after a 16 pt icon (Client column).
 private final class LabelCell: NSTableCellView {
     let label = NSTextField(labelWithString: "")
+    let icon = NSImageView()
 
-    init(identifier: NSUserInterfaceItemIdentifier, alignment: NSTextAlignment) {
+    init(identifier: NSUserInterfaceItemIdentifier, withIcon: Bool) {
         super.init(frame: .zero)
         self.identifier = identifier
-        label.lineBreakMode = identifier.rawValue == "path" ? .byTruncatingMiddle : .byTruncatingTail
-        label.alignment = alignment
+        label.lineBreakMode = .byTruncatingTail
         label.translatesAutoresizingMaskIntoConstraints = false
         label.cell?.truncatesLastVisibleLine = true
         addSubview(label)
         textField = label
-        NSLayoutConstraint.activate([
-            label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+        var constraints = [
             label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -2),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
-        ])
+        ]
+        if withIcon {
+            icon.translatesAutoresizingMaskIntoConstraints = false
+            icon.imageScaling = .scaleProportionallyUpOrDown
+            addSubview(icon)
+            imageView = icon
+            constraints += [
+                icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2),
+                icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+                icon.widthAnchor.constraint(equalToConstant: 16),
+                icon.heightAnchor.constraint(equalToConstant: 16),
+                label.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 5),
+            ]
+        } else {
+            constraints.append(label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 2))
+        }
+        NSLayoutConstraint.activate(constraints)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+}
+
+/// The request state dot.
+private final class DotCell: NSTableCellView {
+    var color: NSColor = .systemGreen {
+        didSet { needsDisplay = true }
+    }
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        setAccessibilityElement(true)
+        setAccessibilityRole(.image)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let side: CGFloat = 8
+        let rect = NSRect(x: (bounds.width - side) / 2, y: (bounds.height - side) / 2, width: side, height: side)
+        color.setFill()
+        NSBezierPath(ovalIn: rect).fill()
+    }
+}
+
+/// A small rounded badge: method ("CONNECT") or status ("200", "Active").
+final class BadgeCell: NSTableCellView {
+    enum Tone {
+        case neutral, green, orange, red
+
+        var foreground: NSColor {
+            switch self {
+            case .neutral: .secondaryLabelColor
+            case .green: .systemGreen
+            case .orange: .systemOrange
+            case .red: .systemRed
+            }
+        }
+
+        var background: NSColor {
+            switch self {
+            case .neutral: NSColor.labelColor.withAlphaComponent(0.07)
+            case .green: NSColor.systemGreen.withAlphaComponent(0.16)
+            case .orange: NSColor.systemOrange.withAlphaComponent(0.2)
+            case .red: NSColor.systemRed.withAlphaComponent(0.18)
+            }
+        }
+    }
+
+    private var text = ""
+    private var tone = Tone.neutral
+    private static let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold)
+
+    init(identifier: NSUserInterfaceItemIdentifier) {
+        super.init(frame: .zero)
+        self.identifier = identifier
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+
+    func set(text: String, tone: Tone) {
+        guard text != self.text || tone != self.tone else { return }
+        self.text = text
+        self.tone = tone
+        setAccessibilityLabel(text)
+        needsDisplay = true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !text.isEmpty else { return }
+        let attributes: [NSAttributedString.Key: Any] = [.font: Self.font, .foregroundColor: tone.foreground]
+        let string = NSAttributedString(string: text, attributes: attributes)
+        let size = string.size()
+        let width = min(size.width + 10, bounds.width - 2)
+        let height: CGFloat = 17
+        let box = NSRect(x: 1, y: ((bounds.height - height) / 2).rounded(), width: width, height: height)
+        tone.background.setFill()
+        NSBezierPath(roundedRect: box, xRadius: 4, yRadius: 4).fill()
+        let textRect = NSRect(x: box.minX + 5, y: box.midY - size.height / 2, width: width - 10, height: size.height)
+        string.draw(with: textRect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine])
+    }
 }
 
 /// Purple capsule with the first applied rule's name (+N for more).

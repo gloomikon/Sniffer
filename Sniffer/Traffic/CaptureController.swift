@@ -13,6 +13,9 @@ final class CaptureController {
 
     let store = TrafficStore()
     private(set) var status = Status.stopped
+    /// Paused: the proxy keeps forwarding, but new requests are not added to the list.
+    /// Requests already in the list still get their responses.
+    var isRecording = true
 
     private let feed = TrafficFeed()
     private var server: ProxyServer?
@@ -54,8 +57,25 @@ final class CaptureController {
         drainTask = nil
         await server?.stop()
         server = nil
-        store.apply(feed.drain())
+        store.apply(recorded(feed.drain()))
+        skippedIDs = []
         status = .stopped
+    }
+
+    /// Requests that started while paused: their later updates must not add them after Resume.
+    private var skippedIDs = Set<Int>()
+
+    private func recorded(_ batch: [Exchange]) -> [Exchange] {
+        guard !isRecording || !skippedIDs.isEmpty else { return batch }
+        return batch.filter { exchange in
+            if skippedIDs.contains(exchange.id) {
+                if exchange.state != .active { skippedIDs.remove(exchange.id) }
+                return false
+            }
+            guard !isRecording, store.exchange(id: exchange.id) == nil else { return true }
+            if exchange.state == .active { skippedIDs.insert(exchange.id) }
+            return false
+        }
     }
 
     /// Batches UI updates: at most ~10 per second however busy the proxy is.
@@ -64,7 +84,7 @@ final class CaptureController {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(100))
                 guard let self else { return }
-                self.store.apply(self.feed.drain())
+                self.store.apply(self.recorded(self.feed.drain()))
             }
         }
     }
