@@ -11,3 +11,4 @@ Config/Secrets.xcconfig
 .claude/worktrees/
 __pycache__/
 build-release.noindex/
+.build/
