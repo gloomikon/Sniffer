@@ -207,6 +207,7 @@ private struct OverrideProxyMenuItem: View {
             get: { proxy.showsOn },
             set: { _ in flip() }
         ))
+        .keyboardShortcut("o", modifiers: [.command, .option])
         .disabled(!model.capture.isListening || proxy.pendingOn != nil || proxy.state == .checking || proxy.state == .working)
     }
 

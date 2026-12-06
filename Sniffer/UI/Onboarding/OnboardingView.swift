@@ -54,14 +54,23 @@ struct OnboardingView: View {
             .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.separator))
             .padding(.horizontal, 28)
 
-            Toggle(isOn: $overrideAtLaunch) {
-                Text("Override macOS Proxy every time Sniffer starts")
-                Text("Change it later in Settings → General.")
+            if HelperInstaller.canInstall {
+                Toggle(isOn: $overrideAtLaunch) {
+                    Text("Override macOS Proxy every time Sniffer starts")
+                    Text("Change it later in Settings → General.")
+                }
+                .toggleStyle(.checkbox)
+                .disabled(running)
+                .padding(.horizontal, 28)
+                .padding(.top, 14)
             }
-            .toggleStyle(.checkbox)
-            .disabled(!HelperInstaller.canInstall || running)
-            .padding(.horizontal, 28)
-            .padding(.top, 14)
+            if !HelperInstaller.canInstall, bootedSimulators.isEmpty {
+                Text("Boot a simulator, then click Refresh.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 28)
+                    .padding(.top, 14)
+            }
 
             KeychainWaitNote(certificates: certificates)
                 .padding(.horizontal, 28)
@@ -132,7 +141,7 @@ struct OnboardingView: View {
                 .keyboardShortcut(.defaultAction)
                 .controlSize(.large)
                 .buttonStyle(.borderedProminent)
-                .disabled(running)
+                .disabled(running || (!HelperInstaller.canInstall && bootedSimulators.isEmpty))
             }
         }
     }
@@ -301,8 +310,8 @@ struct OnboardingView: View {
         if let error = certificates.lastError { return fail(.simulators, error) }
 
         router.onboardingSeen = true
-        // In a Debug build the helper step can't run: keep the window open so "Copy Command" stays visible.
-        finished = proxy.isOn
+        // Done once every step this build can run is done (a Debug build can't install the helper).
+        finished = proxy.isOn || !HelperInstaller.canInstall
     }
 
     private func trustOnMac() async {

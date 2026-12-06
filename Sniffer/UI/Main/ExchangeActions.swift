@@ -241,8 +241,10 @@ final class ExchangeActions {
     }
 
     /// A new Map Local rule with example values, opened in the Rules window.
+    /// A blank Map Local rule, created off: an example pattern must not start rewriting traffic.
     func createBlankMapLocal() {
-        let (rule, content) = RuleDrafts.blank(.mapLocal)
+        var (rule, content) = RuleDrafts.blank(.mapLocal)
+        rule.enabled = false
         create(rule, content: content)
     }
 

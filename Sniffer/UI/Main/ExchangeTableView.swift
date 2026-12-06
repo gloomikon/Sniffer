@@ -45,7 +45,7 @@ struct ExchangeTableView: NSViewRepresentable {
             }
             table.addTableColumn(tableColumn)
         }
-        table.autosaveName = "ExchangeTable.v3"
+        table.autosaveName = "ExchangeTable.v4"
         table.autosaveTableColumns = true
         table.dataSource = context.coordinator
         table.delegate = context.coordinator
@@ -120,10 +120,10 @@ struct ExchangeTableView: NSViewRepresentable {
             case .client: 130
             case .method: 74
             case .status: 62
-            case .time: 92
+            case .time: 102
             case .duration: 64
-            case .request: 64
-            case .response: 70
+            case .request: 78
+            case .response: 78
             case .ssl: 34
             case .edited: 70
             case .comment: 80

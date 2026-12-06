@@ -22,7 +22,7 @@ open /Applications/Sniffer.app
 2. **Setup → Certificate:** Sniffer made its own root certificate on first launch (private key in your Keychain, it never leaves the Mac).
    Click Install next to each booted simulator. Optional: Trust on this Mac for Safari / Mac apps.
 3. **Setup → Decode:** add the domains whose HTTPS you want to read (`api.example.com`, `*.example.com`), or turn on Decode all.
-4. Turn on **System Proxy** in the toolbar and use your app in the simulator.
+4. Turn on **Override macOS Proxy** in the toolbar and use your app in the simulator.
 
 After each rebuild (`make install` again) the helper asks to be reinstalled once: it only talks to the exact build it was installed for.
 macOS may also ask once for your login password because the new build wants to use («export») the «Sniffer Root CA key» in your Keychain:
