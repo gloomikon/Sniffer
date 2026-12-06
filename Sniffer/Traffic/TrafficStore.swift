@@ -76,9 +76,11 @@ final class TrafficStore {
             drop += 1
         }
         guard drop > 0 else { return }
+        // Rows are in arrival order, not id order: the floor must clear every dropped id.
+        let highestDropped = exchanges.prefix(drop).map(\.id).max() ?? 0
         exchanges.removeFirst(drop)
         bodyBytes = bytesAfter
-        floorID = exchanges.first?.id ?? highestID + 1
+        floorID = max(floorID, highestDropped + 1)
         indexByID = Dictionary(uniqueKeysWithValues: exchanges.enumerated().map { ($1.id, $0) })
     }
 

@@ -102,6 +102,14 @@ struct ProxyServerTests {
         }
     }
 
+    @Test func rechunksMixedCaseChunkedResponses() async throws {
+        try await withHarness { h in
+            let response = try await h.send("GET http://127.0.0.1:\(h.originPort)/mixed-case-chunked HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            #expect(response.contains("transfer-encoding: chunked"))
+            #expect(response.hasSuffix("3\r\nabc\r\n0\r\n\r\n"))
+        }
+    }
+
     @Test func noContentResponseHasNoBodyFraming() async throws {
         try await withHarness { h in
             let response = try await h.send("GET http://127.0.0.1:\(h.originPort)/nocontent HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
@@ -265,6 +273,14 @@ private final class OriginHandler: ChannelInboundHandler {
                 if head.method != .HEAD {
                     context.write(wrapOutboundOut(.body(.byteBuffer(ByteBuffer(string: "chunked body")))), promise: nil)
                 }
+                context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
+                return
+            }
+            if head.uri == "/mixed-case-chunked" {
+                var headers = HTTPHeaders()
+                headers.add(name: "Transfer-Encoding", value: "Chunked")
+                context.write(wrapOutboundOut(.head(HTTPResponseHead(version: .http1_1, status: .ok, headers: headers))), promise: nil)
+                context.write(wrapOutboundOut(.body(.byteBuffer(ByteBuffer(string: "abc")))), promise: nil)
                 context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
                 return
             }

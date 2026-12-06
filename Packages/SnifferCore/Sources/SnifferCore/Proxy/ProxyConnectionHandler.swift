@@ -353,7 +353,8 @@ extension ProxyConnectionHandler {
             pending.exchange.statusCode = Int(head.status.code)
             pending.exchange.responseHeaders = head.headers.map { Header(name: $0.name, value: $0.value) }
             let clientHead = clientResponseHead(for: head, pending: &pending)
-            context.write(wrapOutboundOut(.head(clientHead)), promise: nil)
+            // Flush now: SSE and long-poll origins send headers and then wait.
+            context.writeAndFlush(wrapOutboundOut(.head(clientHead)), promise: nil)
             responseHeadSent = true
             state = .forwarding(pending)
 
@@ -409,7 +410,6 @@ extension ProxyConnectionHandler {
         let clientIsHTTP11 = pending.head.version.major > 1 || (pending.head.version.major == 1 && pending.head.version.minor >= 1)
         let bodyless = pending.head.method == .HEAD || head.status == .noContent || head.status == .notModified
         let hasLength = headers.contains(name: "content-length")
-        let isChunked = headers[canonicalForm: "transfer-encoding"].contains { $0.lowercased() == "chunked" }
 
         if bodyless {
             // No body follows. Keep Content-Length as advertised (allowed for HEAD/304) but never
@@ -419,10 +419,9 @@ extension ProxyConnectionHandler {
         } else if hasLength {
             headers.remove(name: "transfer-encoding")
         } else if clientIsHTTP11 {
-            if !isChunked {
-                headers.remove(name: "transfer-encoding")
-                headers.add(name: "transfer-encoding", value: "chunked")
-            }
+            // The decoder already removed any upstream chunking; re-chunk for the client. NIO's encoder
+            // only recognises the exact value "chunked" (not "Chunked" or "gzip, chunked").
+            headers.replaceOrAdd(name: "transfer-encoding", value: "chunked")
         } else {
             // HTTP/1.0 can't do chunked: the end of the body is the end of the connection.
             headers.remove(name: "transfer-encoding")
