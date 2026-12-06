@@ -130,6 +130,7 @@ private struct ExchangeDetail: View {
                 if body.totalSize > 0 {
                     Divider()
                     FormattedBody(content: body, key: key)
+                        .id(key)
                 }
             }
             .font(.callout)
@@ -157,9 +158,11 @@ private struct FormattedBody: View {
         }
         .task(id: "\(key)-\(content.totalSize)-\(content.data.count)") {
             let captured = content
-            text = await Task.detached(priority: .userInitiated) {
+            let formatted = await Task.detached(priority: .userInitiated) {
                 ExchangeFormatting.body(captured)
             }.value
+            guard !Task.isCancelled else { return }
+            text = formatted
         }
     }
 }
