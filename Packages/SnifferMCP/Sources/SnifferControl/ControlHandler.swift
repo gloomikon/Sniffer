@@ -61,12 +61,23 @@ public enum ControlMethod: String, Sendable, CaseIterable {
     case getScriptAPI = "get_script_api"
 }
 
-/// The control socket location.
+/// The control socket location. Debug builds keep their own folder (`Sniffer Debug`), like rules and the CA,
+/// so a Debug and a Release app never share one socket.
 public enum ControlPaths {
     /// `~/Library/Application Support/Sniffer/control/control.sock`
-    public static var defaultSocketPath: String {
+    public static var defaultSocketPath: String { socketPath(debug: false) }
+
+    public static func socketPath(debug: Bool) -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        return home + "/Library/Application Support/Sniffer/control/control.sock"
+        let folder = debug ? "Sniffer Debug" : "Sniffer"
+        return home + "/Library/Application Support/\(folder)/control/control.sock"
+    }
+
+    /// For `sniffer-mcp` inside an app bundle: the socket of the app it ships in (Debug or Release).
+    public static func socketPathForEnclosingApp(executable: URL) -> String {
+        let info = executable.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Info.plist")
+        let identifier = (NSDictionary(contentsOf: info)?["CFBundleIdentifier"] as? String) ?? ""
+        return socketPath(debug: identifier.hasSuffix(".debug"))
     }
 }
 

@@ -78,6 +78,8 @@ final class ProxyConnectionHandler {
     private var client: Client?
     /// Client resolution was started and has not answered yet.
     private var clientPending = false
+    /// The blind tunnel's recorder, kept so a client found later still reaches its row.
+    private var tunnelRecorder: TunnelRecorder?
     /// Fires when a CONNECT has waited `clientWaitLimit` for its client.
     private var clientWaitTimer: Scheduled<Void>?
     /// The CONNECT's `.end` part already arrived (while waiting for the client).
@@ -174,6 +176,9 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
             exchange.client = client
             state = .connecting(exchange)
             server.emit(exchange)
+        case .tunnelReady:
+            // A blind tunnel already running: the lookup finished after the CONNECT was answered.
+            tunnelRecorder?.setClient(client)
         default:
             break
         }
@@ -1020,6 +1025,7 @@ extension ProxyConnectionHandler {
             _ = pipeline.removeHandler(name: Name.encoder)
 
             let recorder = TunnelRecorder(exchange: exchange, sink: server.eventSink)
+            tunnelRecorder = recorder
             let glue = GlueHandler.matchedPair(recorder: recorder)
             try pipeline.addHandler(glue.client)
             try peer.pipeline.syncOperations.addHandler(glue.server)

@@ -134,9 +134,9 @@ final class CertificateController {
     }
 
     func untrustOnMac() async {
-        guard let sha1 = try? authority?.rootSHA1Hex else { return }
+        guard let sha1 = try? authority?.rootSHA1Hex, let pem = try? authority?.rootPEM else { return }
         await perform("mac") {
-            try MacTrust.untrust(pemFile: Self.certificateFile, sha1Hex: sha1)
+            try Self.withFreshPEM(pem) { try MacTrust.untrust(pemFile: $0, sha1Hex: sha1) }
         }
     }
 

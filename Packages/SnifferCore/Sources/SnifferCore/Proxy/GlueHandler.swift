@@ -12,6 +12,13 @@ final class TunnelRecorder {
         self.sink = sink
     }
 
+    /// The client app was found after the tunnel opened: show it on the tunnel's row now.
+    func setClient(_ client: Client) {
+        guard !finished, exchange.client == nil else { return }
+        exchange.client = client
+        sink(exchange)
+    }
+
     func countUp(_ bytes: Int) { exchange.bytesUp += bytes }
     func countDown(_ bytes: Int) { exchange.bytesDown += bytes }
 

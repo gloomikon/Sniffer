@@ -98,6 +98,11 @@ final class SystemProxyController {
 
     /// Called on quit: restore now rather than relying on the dropped connection.
     func disableForQuit() async {
+        // A switch-on still in flight at quit leaves the state `.off`: restore anyway.
+        if pendingOn != nil {
+            try? await client.disable()
+            return
+        }
         switch state {
         case .off, .needsInstall: return
         default: try? await client.disable()

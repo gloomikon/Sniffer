@@ -467,16 +467,28 @@ private struct TunnelResponse: View {
                         Text("or")
                             .font(.callout)
                             .foregroundStyle(.secondary)
-                        Button("Enable all domains from \u{201C}\(client.name)\u{201D}") {
+                        Button("Enable all domains from \u{201C}\(client.appName)\u{201D}") {
                             actions.decode(app: client)
                             enabledApp = true
                         }
                         .disabled(!certificateReady)
                     }
-                    if !certificateReady {
-                        Text("Sniffer's certificate is still loading.")
+                    switch actions.certificates.status {
+                    case .loading:
+                        ProgressView("Loading Sniffer's certificate…")
+                            .controlSize(.small)
                             .font(.caption)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
+                    case .failed(let message):
+                        Text("Sniffer's certificate isn't available: \(message)")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .multilineTextAlignment(.center)
+                            .frame(maxWidth: 380)
+                        Button("Try Again") { Task { await actions.certificates.load() } }
+                            .controlSize(.small)
+                    case .ready:
+                        EmptyView()
                     }
                 }
             }
@@ -486,6 +498,6 @@ private struct TunnelResponse: View {
     }
 
     private var isEnabled: Bool {
-        enabledApp || actions.certificates.policy.shouldDecode(exchange.host)
+        enabledApp || actions.certificates.policy.shouldDecode(host: exchange.host, client: exchange.client)
     }
 }

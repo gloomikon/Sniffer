@@ -13,7 +13,7 @@ final class MCPController {
 
     func apply(enabled: Bool, bridge: MCPBridge) {
         if enabled, server == nil {
-            let server = ControlServer(handler: AppControlHandler(bridge: bridge))
+            let server = ControlServer(socketPath: AppPaths.support.appendingPathComponent("control/control.sock").path, handler: AppControlHandler(bridge: bridge))
             do {
                 try server.start()
                 self.server = server
