@@ -86,11 +86,11 @@ public enum RuleStoreError: Error, CustomStringConvertible, Sendable {
 public final class RuleStore: Sendable {
     public let root: URL
 
-    private let state: Mutex<RuleSnapshot>
+    let state: Mutex<RuleSnapshot>
     private let broadcaster = Broadcaster<RuleSnapshot>()
     private let watcher = Mutex<DirectoryWatcher?>(nil)
     /// Serializes mutations and reloads (disk + snapshot) without holding `state` during IO.
-    private let ioLock = Mutex<Void>(())
+    let ioLock = Mutex<Void>(())
 
     static let folderMetaFile = "folder.json"
     static let ruleSuffix = ".rule.json"
@@ -237,6 +237,8 @@ public final class RuleStore: Sendable {
                     rule.mapLocal?.bodyFile = Self.uniqueName(base: fileSlug, suffix: ".body\(ext)", in: dir)
                 }
             }
+            if rule.kind == .block, rule.block == nil { rule.block = BlockConfig() }
+            if rule.kind != .mapLocal && rule.kind != .script { content = nil }
             try Self.validate(rule)
             try writeContent(content, for: rule, in: dir)
             try Self.writeRule(rule, to: dir.appendingPathComponent(fileName))
@@ -315,6 +317,163 @@ public final class RuleStore: Sendable {
         }
     }
 
+    // MARK: Ordering and moving
+
+    /// Puts folders in the given order (IDs not listed keep their relative order after the listed ones).
+    public func reorderFolders(_ ids: [String]) throws {
+        try ioLock.withLock { _ in
+            let snap = state.withLock { $0 }
+            let ordered = Self.applyOrder(ids, to: snap.folders.map(\.id))
+            for (index, id) in ordered.enumerated() {
+                guard var folder = snap.folder(id: id), folder.order != index, let dir = snap.folderDirs[id] else { continue }
+                folder.order = index
+                try Self.writeFolderMeta(folder, to: dir)
+            }
+            reloadLocked()
+        }
+    }
+
+    /// Puts a folder's rules in the given order.
+    public func reorderRules(inFolder folderID: String, _ ids: [String]) throws {
+        try ioLock.withLock { _ in
+            let snap = state.withLock { $0 }
+            guard let folder = snap.folder(id: folderID) else { throw RuleStoreError.folderNotFound(folderID) }
+            try renumber(Self.applyOrder(ids, to: folder.rules.map(\.id)), in: snap)
+            reloadLocked()
+        }
+    }
+
+    /// Moves a rule (its file and content file) to another folder, at `index` there (end when `nil`).
+    /// Within the same folder this only reorders. The rule keeps its ID and settings.
+    @discardableResult
+    public func moveRule(id: String, toFolder folderID: String, at index: Int? = nil) throws -> Rule {
+        try ioLock.withLock { _ in
+            let snap = state.withLock { $0 }
+            guard let rule = snap.rule(id: id), let file = snap.ruleFiles[id],
+                  let fromID = snap.ruleFolderIDs[id], let fromDir = snap.folderDirs[fromID],
+                  let from = snap.folder(id: fromID) else { throw RuleStoreError.ruleNotFound(id) }
+            guard let to = snap.folder(id: folderID), let toDir = snap.folderDirs[folderID] else {
+                throw RuleStoreError.folderNotFound(folderID)
+            }
+            var targetIDs = to.rules.map(\.id).filter { $0 != id }
+            var requested = index ?? targetIDs.count
+            // `index` counts the rule itself when it stays in its folder: past its old place, one less.
+            if fromID == folderID, let old = to.rules.firstIndex(where: { $0.id == id }), requested > old { requested -= 1 }
+            let position = min(max(requested, 0), targetIDs.count)
+            targetIDs.insert(id, at: position)
+            if fromID == folderID {
+                try renumber(targetIDs, in: snap)
+                reloadLocked()
+                return state.withLock { $0.rule(id: id) } ?? rule
+            }
+
+            var moved = rule
+            let fm = FileManager.default
+            let slug = String(file.lastPathComponent.dropLast(Self.ruleSuffix.count))
+            let newFileName = Self.uniqueName(base: slug, suffix: Self.ruleSuffix, in: toDir)
+            var contentToRemove: URL?
+            if let content = rule.contentFile, !(Self.resolve(content, in: fromDir).map { fm.fileExists(atPath: $0.path) } ?? false) {
+                // The file is gone: don't let the old name pick up another rule's file in the target folder.
+                let name = (content as NSString).lastPathComponent
+                let ext = (name as NSString).pathExtension
+                let unique = Self.uniqueName(base: (name as NSString).deletingPathExtension, suffix: ext.isEmpty ? "" : ".\(ext)", in: toDir)
+                switch rule.kind {
+                case .mapLocal: moved.mapLocal?.bodyFile = unique
+                case .script: moved.script?.file = unique
+                case .mapRemote, .block: break
+                }
+            }
+            if let content = rule.contentFile, let source = Self.resolve(content, in: fromDir), fm.fileExists(atPath: source.path) {
+                let data: Data
+                do { data = try Data(contentsOf: source) } catch { throw RuleStoreError.io(error.localizedDescription) }
+                let name = source.lastPathComponent
+                let ext = (name as NSString).pathExtension
+                let base = (name as NSString).deletingPathExtension
+                let newName = Self.uniqueName(base: base, suffix: ext.isEmpty ? "" : ".\(ext)", in: toDir)
+                switch rule.kind {
+                case .mapLocal: moved.mapLocal?.bodyFile = newName
+                case .script: moved.script?.file = newName
+                case .mapRemote, .block: break
+                }
+                try Self.validate(moved)
+                // New copy first, then the old files: a failure never loses the rule.
+                try writeContent(data, for: moved, in: toDir)
+                let shared = from.rules.contains { $0.id != id && $0.contentFile == content }
+                if !shared { contentToRemove = source }
+            }
+            moved.order = position
+            try Self.writeRule(moved, to: toDir.appendingPathComponent(newFileName))
+            do {
+                try fm.removeItem(at: file)
+                if let contentToRemove { try fm.removeItem(at: contentToRemove) }
+            } catch {
+                throw RuleStoreError.io(error.localizedDescription)
+            }
+            reloadLocked()
+            let fresh = state.withLock { $0 }
+            try renumber(targetIDs, in: fresh)
+            try renumber(from.rules.map(\.id).filter { $0 != id }, in: fresh)
+            reloadLocked()
+            return state.withLock { $0.rule(id: id) } ?? moved
+        }
+    }
+
+    /// A copy of a rule (and its content file) right after it, switched off, named "<name> copy".
+    @discardableResult
+    public func duplicateRule(id: String) throws -> Rule {
+        let snap = snapshot
+        guard let rule = snap.rule(id: id), let folderID = snap.ruleFolderIDs[id] else { throw RuleStoreError.ruleNotFound(id) }
+        var copy = rule
+        copy.id = UUID().uuidString
+        copy.name = rule.name + " copy"
+        copy.enabled = false
+        copy.createdAt = Date()
+        copy.mapLocal?.bodyFile = nil
+        copy.script = nil
+        let created = try createRule(copy, inFolder: folderID, content: content(ofRule: id))
+        let ids = snap.folder(id: folderID)?.rules.map(\.id) ?? []
+        if let index = ids.firstIndex(of: id) {
+            var order = ids
+            order.insert(created.id, at: index + 1)
+            try reorderRules(inFolder: folderID, order)
+        }
+        return snapshot.rule(id: created.id) ?? created
+    }
+
+    /// Ends the review of imported rules: clears their import flag and turns on the ones in `enable`.
+    public func approveImportedRules(_ ids: [String], enable: Set<String>) throws {
+        try ioLock.withLock { _ in
+            let snap = state.withLock { $0 }
+            for id in ids where snap.rule(id: id) == nil || snap.ruleFiles[id] == nil {
+                throw RuleStoreError.ruleNotFound(id)
+            }
+            for id in ids {
+                guard var rule = snap.rule(id: id), let file = snap.ruleFiles[id] else { continue }
+                rule.imported = nil
+                rule.enabled = enable.contains(id)
+                try Self.writeRule(rule, to: file)
+            }
+            reloadLocked()
+        }
+    }
+
+    /// Caller holds `ioLock`. Writes `order` = position for every rule whose order differs.
+    private func renumber(_ ids: [String], in snap: RuleSnapshot) throws {
+        for (index, id) in ids.enumerated() {
+            guard var rule = snap.rule(id: id), rule.order != index, let file = snap.ruleFiles[id] else { continue }
+            rule.order = index
+            try Self.writeRule(rule, to: file)
+        }
+    }
+
+    /// `ids` first (known ones only, no duplicates), then the rest in their current order.
+    static func applyOrder(_ ids: [String], to current: [String]) -> [String] {
+        var seen = Set<String>()
+        let known = Set(current)
+        let head = ids.filter { known.contains($0) && seen.insert($0).inserted }
+        return head + current.filter { !seen.contains($0) }
+    }
+
     // MARK: Watching
 
     public func stopWatching() {
@@ -335,7 +494,7 @@ public final class RuleStore: Sendable {
     // MARK: Internals
 
     /// Caller holds `ioLock`.
-    private func reloadLocked() {
+    func reloadLocked() {
         let fresh = Self.load(root: root)
         let changed = state.withLock { current -> Bool in
             guard current != fresh else { return false }
@@ -345,7 +504,7 @@ public final class RuleStore: Sendable {
         if changed { broadcaster.yield(fresh) }
     }
 
-    private func writeContent(_ content: Data?, for rule: Rule, in dir: URL) throws {
+    func writeContent(_ content: Data?, for rule: Rule, in dir: URL) throws {
         guard let content, let file = rule.contentFile else { return }
         guard let url = Self.resolve(file, in: dir) else {
             throw RuleStoreError.invalidRule("content file must stay inside the folder: \(file)")
@@ -384,6 +543,18 @@ public final class RuleStore: Sendable {
         case .script:
             guard let file = rule.script?.file, !file.isEmpty else { throw RuleStoreError.invalidRule("script file missing") }
             try checkContentFile(file, field: "script file", allowed: ["js"])
+        case .mapRemote:
+            guard let config = rule.mapRemote else { throw RuleStoreError.invalidRule("mapRemote settings missing") }
+            do {
+                try MapRemote.validate(config.destination)
+            } catch {
+                throw RuleStoreError.invalidRule("\(error)")
+            }
+        case .block:
+            let config = rule.block ?? BlockConfig()
+            if config.action == .respond, !HTTPHeaderCheck.allowedStatus.contains(config.status) {
+                throw RuleStoreError.invalidRule("status \(config.status) out of range (200-599)")
+            }
         }
     }
 
@@ -444,11 +615,12 @@ public final class RuleStore: Sendable {
 
     // MARK: Encoding
 
-    private struct FolderMeta: Codable {
+    struct FolderMeta: Codable {
         var id: String
         var name: String
         var enabled: Bool?
         var order: Int?
+        var imported: FolderImportInfo?
     }
 
     static let encoder: JSONEncoder = {
@@ -464,8 +636,8 @@ public final class RuleStore: Sendable {
         return d
     }
 
-    private static func writeFolderMeta(_ folder: RuleFolder, to dir: URL) throws {
-        let meta = FolderMeta(id: folder.id, name: folder.name, enabled: folder.enabled, order: folder.order)
+    static func writeFolderMeta(_ folder: RuleFolder, to dir: URL) throws {
+        let meta = FolderMeta(id: folder.id, name: folder.name, enabled: folder.enabled, order: folder.order, imported: folder.imported)
         do {
             var data = try encoder.encode(meta)
             data.append(0x0A)
@@ -475,7 +647,7 @@ public final class RuleStore: Sendable {
         }
     }
 
-    private static func writeRule(_ rule: Rule, to url: URL) throws {
+    static func writeRule(_ rule: Rule, to url: URL) throws {
         do {
             var data = try encoder.encode(rule)
             data.append(0x0A)
@@ -514,7 +686,7 @@ public final class RuleStore: Sendable {
                 errors.append(RuleLoadError(path: "\(dirName)/\(folderMetaFile)", message: "Duplicate folder id \(meta.id)"))
                 continue
             }
-            var folder = RuleFolder(id: meta.id, name: meta.name, enabled: meta.enabled ?? true, order: meta.order ?? 0)
+            var folder = RuleFolder(id: meta.id, name: meta.name, enabled: meta.enabled ?? true, order: meta.order ?? 0, imported: meta.imported)
             snap.folderDirs[meta.id] = dir
 
             let files = (try? fm.contentsOfDirectory(atPath: dir.path)) ?? []
@@ -562,7 +734,8 @@ public final class RuleStore: Sendable {
                     errors.append(RuleLoadError(path: path, message: "\(error)"))
                     continue
                 }
-                guard rule.enabled, let matcher = try? RuleMatcher(rule: rule) else { continue }
+                // Imported rules never run before the owner has reviewed them.
+                guard rule.enabled, rule.imported == nil, let matcher = try? RuleMatcher(rule: rule) else { continue }
                 let active = ActiveRule(
                     rule: rule,
                     folderID: folder.id,

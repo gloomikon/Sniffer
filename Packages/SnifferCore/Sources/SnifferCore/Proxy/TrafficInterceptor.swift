@@ -34,6 +34,8 @@ public enum RequestDecision: Sendable {
     case forward(InterceptedRequest, responseHooks: [String], applied: [String])
     /// Answer without contacting the server.
     case respond(InterceptedResponse, applied: [String])
+    /// Close the client connection without an answer (a Block List rule set to "drop").
+    case drop(applied: [String])
 }
 
 /// Rewrites traffic (Map Local, scripts). Called off the event loop; may be slow.
