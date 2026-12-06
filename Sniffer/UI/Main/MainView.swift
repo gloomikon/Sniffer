@@ -1,7 +1,8 @@
 import SnifferCore
+import SnifferRules
 import SwiftUI
 
-/// The main window: sidebar, filter bar, request table, detail split.
+/// The main window: source list, type filter bar, request table, request | response, bottom status bar.
 /// The body itself observes almost nothing: live data is read by small child views so a busy proxy
 /// redraws only the table, the counts and the selected request.
 struct MainView: View {
@@ -12,6 +13,9 @@ struct MainView: View {
     @State private var filter = TrafficFilter()
     @State private var selection: Exchange.ID?
     @State private var actions: ExchangeActions
+    @State private var showingFilterRow = false
+    @AppStorage("autoSelect") private var autoSelect = false
+    @AppStorage("tableSplit") private var tableSplit = 0.55
     @FocusState private var searchFocused: Bool
     @Environment(\.openWindow) private var openWindow
 
@@ -24,32 +28,41 @@ struct MainView: View {
     var body: some View {
         NavigationSplitView {
             SidebarView(store: model.capture.store, actions: actions, selection: $filter.source)
-                .navigationSplitViewColumnWidth(min: 180, ideal: 230, max: 360)
+                .navigationSplitViewColumnWidth(min: 190, ideal: 250, max: 420)
         } detail: {
-            VSplitView {
-                VStack(spacing: 0) {
-                    FilterBar(filter: $filter, list: list)
+            VStack(spacing: 0) {
+                HelperBanner(model: model, router: router)
+                TypeFilterBar(kind: $filter.kind)
+                if showingFilterRow {
                     Divider()
-                    TrafficTable(model: model, list: list, actions: actions, selection: $selection) {
-                        filter = TrafficFilter()
+                    FilterRow(filter: $filter, searchFocused: $searchFocused) {
+                        filter = TrafficFilter(source: filter.source, kind: filter.kind)
                     }
                 }
-                .frame(minHeight: 180, idealHeight: 380)
-                SelectedExchangeView(store: model.capture.store, selection: selection, actions: actions)
-                    .frame(minHeight: 160, idealHeight: 320)
-            }
-            .safeAreaInset(edge: .top, spacing: 0) { HelperBanner(model: model, router: router) }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: 0) {
-                    NoticeBar(actions: actions)
-                    StatusBar(model: model)
+                Divider()
+                ResizableSplit(axis: .vertical, fraction: $tableSplit, minFirst: 120, minSecond: 160) {
+                    TrafficTable(model: model, list: list, actions: actions, autoSelect: autoSelect, selection: $selection) {
+                        filter = TrafficFilter()
+                    }
+                } second: {
+                    SelectedExchangeView(store: model.capture.store, selection: selection, actions: actions)
                 }
+                NoticeBar(actions: actions)
+                Divider()
+                BottomBar(
+                    model: model,
+                    list: list,
+                    selection: selection,
+                    filterActive: showingFilterRow || filter.status != .any || filter.method != nil || !filter.search.isEmpty,
+                    autoSelect: $autoSelect,
+                    toggleFilter: { showingFilterRow.toggle() }
+                )
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .searchable(text: $filter.search, placement: .toolbar, prompt: "URL, body, status:4xx, method:POST")
-        .searchFocused($searchFocused)
         .toolbar { toolbar }
         .navigationTitle("Sniffer")
+        .toolbar(removing: .title)
         .focusedSceneValue(\.selectedExchangeID, selection)
         .focusedSceneValue(\.exchangeActions, actions)
         .onAppear {
@@ -64,23 +77,27 @@ struct MainView: View {
             Text(actions.errorMessage ?? "")
         }
         .background {
-            // Cmd+F focuses the search field.
-            Button("Find") { searchFocused = true }
-                .keyboardShortcut("f")
-                .opacity(0)
-                .accessibilityHidden(true)
+            // Cmd+F opens the filter row and focuses its search field.
+            Button("Find") {
+                showingFilterRow = true
+                DispatchQueue.main.async { searchFocused = true }
+            }
+            .keyboardShortcut("f")
+            .opacity(0)
+            .accessibilityHidden(true)
         }
     }
 
     @ToolbarContentBuilder
     private var toolbar: some ToolbarContent {
-        ToolbarItem(placement: .navigation) {
-            CaptureStatusView(capture: model.capture)
-        }
-        ToolbarItem {
-            SystemProxyToggle(model: model)
-        }
-        ToolbarItem {
+        ToolbarItemGroup(placement: .navigation) {
+            RecordButton(capture: model.capture)
+            Button {
+                openWindow(id: WindowID.rules)
+            } label: {
+                Label("New Rule", systemImage: "square.and.pencil")
+            }
+            .help("Open Rules: Map Local and Scripting (⇧⌘R)")
             Button {
                 model.capture.store.clear()
             } label: {
@@ -89,15 +106,24 @@ struct MainView: View {
             .help("Clear the session (⌘K)")
             .accessibilityLabel("Clear session")
         }
-        ToolbarItem {
+        ToolbarItem(placement: .principal) {
+            CaptureStatusView(capture: model.capture)
+        }
+        ToolbarItemGroup(placement: .primaryAction) {
+            SystemProxyToggle(model: model, style: .icon)
             Button {
                 openWindow(id: WindowID.rules)
             } label: {
                 Label("Rules", systemImage: "wand.and.stars")
             }
-            .help("Open Rules (⇧⌘R)")
+            .help("Rules (⇧⌘R)")
+            SettingsLink {
+                Label("Settings", systemImage: "gearshape")
+            }
+            .help("Settings (⌘,)")
         }
     }
+
 }
 
 /// The detail pane for the selected request; the only view that re-reads it as it updates.
@@ -110,8 +136,7 @@ private struct SelectedExchangeView: View {
         if let selection, let exchange = store.exchange(id: selection) {
             ExchangeDetailView(exchange: exchange, actions: actions)
         } else {
-            ContentUnavailableView("No request selected", systemImage: "arrow.left.arrow.right",
-                                   description: Text("Select a request to see its headers and body."))
+            QuietMessage(title: "No request selected")
         }
     }
 }
@@ -120,6 +145,7 @@ private struct TrafficTable: View {
     let model: AppModel
     let list: TrafficListModel
     let actions: ExchangeActions
+    let autoSelect: Bool
     @Binding var selection: Exchange.ID?
     let resetFilter: () -> Void
 
@@ -127,20 +153,25 @@ private struct TrafficTable: View {
         ExchangeTableView(
             rows: list.rows,
             generation: list.generation,
-            showsRules: list.anyRules,
+            autoSelect: autoSelect,
+            storeNewestID: list.newestID,
+            storeNewestPosition: list.newestPosition,
             selection: $selection,
             actions: actions
         )
         .overlay {
             if list.total == 0 {
-                EmptyTrafficView(model: model)
+                EmptyTrafficHint(capture: model.capture)
             } else if list.rows.isEmpty {
-                ContentUnavailableView {
-                    Label("No matching requests", systemImage: "line.3.horizontal.decrease.circle")
-                } description: {
+                VStack(spacing: 6) {
+                    Text("No matching requests")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(.secondary)
                     Text("\(list.total) requests are hidden by the current filter.")
-                } actions: {
+                        .font(.callout)
+                        .foregroundStyle(.tertiary)
                     Button("Show All", action: resetFilter)
+                        .controlSize(.small)
                 }
             }
         }
@@ -152,6 +183,7 @@ private struct NoticeBar: View {
 
     var body: some View {
         if let notice = actions.notice {
+            Divider()
             HStack {
                 Image(systemName: "info.circle").accessibilityHidden(true)
                 Text(notice)
@@ -188,51 +220,124 @@ extension FocusedValues {
     }
 }
 
-// MARK: - Pieces
+// MARK: - Toolbar pieces
 
+/// Pause stops adding new requests to the list; the proxy keeps forwarding traffic.
+private struct RecordButton: View {
+    let capture: CaptureController
+
+    var body: some View {
+        Button {
+            capture.isRecording.toggle()
+        } label: {
+            Label(capture.isRecording ? "Pause" : "Record",
+                  systemImage: capture.isRecording ? "pause.fill" : "record.circle")
+        }
+        .help(capture.isRecording ? "Pause recording: traffic still flows, new requests aren't listed" : "Resume recording")
+    }
+}
+
+/// "● Sniffer | Listening on 127.0.0.1:9190": green while recording, grey when paused or stopped.
 private struct CaptureStatusView: View {
     let capture: CaptureController
 
     var body: some View {
         HStack(spacing: 6) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+            Text("Sniffer")
+            Text("|").foregroundStyle(.tertiary)
             switch capture.status {
             case .listening(let port):
-                Circle().fill(.green).frame(width: 8, height: 8)
-                Text("Listening on 127.0.0.1:\(String(port))")
-                    .monospacedDigit()
+                HStack(spacing: 4) {
+                    Text(capture.isRecording ? "Listening on" : "Paused on")
+                    Text("127.0.0.1:\(String(port))").fontWeight(.semibold)
+                }
             case .stopped:
-                Circle().fill(.secondary).frame(width: 8, height: 8)
                 Text("Not listening")
             case .failed(let message):
-                Circle().fill(.red).frame(width: 8, height: 8)
-                Text("Can't listen")
-                    .help(message)
+                Text("Can't listen").help(message)
             }
         }
-        .font(.callout)
-        .padding(.horizontal, 6)
+        .font(.system(size: 13))
+        .monospacedDigit()
+        .lineLimit(1)
+        .fixedSize()
+        .padding(.horizontal, 10)
         .accessibilityElement(children: .combine)
+    }
+
+    private var dotColor: Color {
+        switch capture.status {
+        case .listening: capture.isRecording ? .green : .secondary
+        case .stopped: .secondary
+        case .failed: .red
+        }
     }
 }
 
-private struct FilterBar: View {
-    @Binding var filter: TrafficFilter
-    let list: TrafficListModel
+// MARK: - Filter bar
 
-    private var shown: Int { list.rows.count }
-    private var total: Int { list.total }
+/// All | HTTP HTTPS WebSocket | JSON Form XML JS CSS GraphQL Document Media Other
+private struct TypeFilterBar: View {
+    @Binding var kind: KindFilter
 
     var body: some View {
-        HStack(spacing: 10) {
-            Picker("Show", selection: $filter.kind) {
-                ForEach(KindFilter.allCases) { kind in
-                    Text(kind.title).tag(kind).help(kind.help)
-                }
+        // Scrolls sideways in narrow windows instead of truncating the titles.
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 2) {
+                item(.all)
+                separator
+                ForEach(KindFilter.protocols) { item($0) }
+                separator
+                ForEach(KindFilter.contentTypes) { item($0) }
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
+            .padding(.horizontal, 8)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(height: 30)
+    }
 
+    private var separator: some View {
+        Divider().frame(height: 14).padding(.horizontal, 4)
+    }
+
+    private func item(_ value: KindFilter) -> some View {
+        Button {
+            kind = value
+        } label: {
+            Text(value.title)
+                .font(.system(size: 12.5))
+                .fixedSize()
+                .foregroundStyle(kind == value ? Color.primary : Color.secondary)
+                .padding(.horizontal, 6)
+                .frame(height: 20)
+                .background {
+                    if kind == value {
+                        RoundedRectangle(cornerRadius: 5).fill(Color.primary.opacity(0.1))
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(value.help)
+        .accessibilityAddTraits(kind == value ? .isSelected : [])
+    }
+}
+
+/// Search, method and status: shown by the Filter button or ⌘F.
+private struct FilterRow: View {
+    @Binding var filter: TrafficFilter
+    var searchFocused: FocusState<Bool>.Binding
+    let reset: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            TextField("Search URL, body, status:4xx, method:POST, host:api", text: $filter.search)
+                .textFieldStyle(.roundedBorder)
+                .focused(searchFocused)
+                .frame(minWidth: 220, maxWidth: 420)
             Picker("Method", selection: $filter.method) {
                 Text("Any Method").tag(String?.none)
                 Divider()
@@ -240,80 +345,125 @@ private struct FilterBar: View {
             }
             .labelsHidden()
             .fixedSize()
-            .help("Filter by HTTP method")
-
+            Picker("Status", selection: $filter.status) {
+                ForEach(StatusFilter.allCases) { Text($0.title).tag($0) }
+            }
+            .labelsHidden()
+            .fixedSize()
             Spacer()
-            if !filter.isEmpty {
-                Button("Reset Filters") { filter = TrafficFilter() }
+            if filter.status != .any || filter.method != nil || !filter.search.isEmpty {
+                Button("Reset", action: reset)
                     .buttonStyle(.link)
             }
-            Text(shown == total ? "\(total) requests" : "\(shown) of \(total)")
-                .font(.callout.monospacedDigit())
-                .foregroundStyle(.secondary)
         }
         .controlSize(.small)
         .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .frame(height: 32)
     }
 }
 
-private struct StatusBar: View {
+// MARK: - Bottom bar
+
+/// Clear, Filter, Auto Select · "1/22 rows selected" · active feature badges.
+private struct BottomBar: View {
     let model: AppModel
+    let list: TrafficListModel
+    let selection: Exchange.ID?
+    let filterActive: Bool
+    @Binding var autoSelect: Bool
+    let toggleFilter: () -> Void
 
     var body: some View {
-        HStack(spacing: 14) {
-            let rules = model.rules.enabledRuleCount
-            Label(rules == 0 ? "No active rules" : rules == 1 ? "1 active rule" : "\(rules) active rules", systemImage: "wand.and.stars")
-                .foregroundStyle(rules > 0 ? .purple : .secondary)
-            Label(proxyText, systemImage: "network")
-            if model.settings.mcpEnabled {
-                Label("Agent access on", systemImage: "sparkles")
+        HStack(spacing: 6) {
+            Button {
+                model.capture.store.clear()
+            } label: {
+                Label("Clear", systemImage: "trash")
             }
-            Spacer()
+            Button(action: toggleFilter) {
+                Label("Filter", systemImage: "line.3.horizontal.decrease")
+            }
+            .tint(filterActive ? .accentColor : nil)
+            .help("Search, method and status filters (⌘F)")
+            Toggle("Auto Select", isOn: $autoSelect)
+                .toggleStyle(.button)
+                .help("Select each new request as it arrives")
+            Spacer(minLength: 8)
+            badges
         }
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 4)
-        .background(.bar)
-        .overlay(alignment: .top) { Divider() }
+        .labelStyle(.titleAndIcon)
+        .controlSize(.small)
+        .padding(.horizontal, 8)
+        .frame(height: 32)
+        .overlay {
+            Text(selectedText)
+                .font(.system(size: 12).monospacedDigit())
+                .foregroundStyle(.secondary)
+                .allowsHitTesting(false)
+        }
     }
 
-    private var proxyText: String {
-        switch model.systemProxy.state {
-        case .on: "System proxy on"
-        case .off, .needsInstall: "System proxy off"
-        case .checking, .working: "System proxy…"
-        case .failed: "System proxy error"
+    private var selectedText: String {
+        let shown = list.rows.count
+        let selected = selection.map { id in list.rows.contains { $0.id == id } ? 1 : 0 } ?? 0
+        return "\(selected)/\(shown) rows selected"
+    }
+
+    @ViewBuilder
+    private var badges: some View {
+        let kinds = activeRuleKinds
+        HStack(spacing: 4) {
+            if kinds.contains(.mapLocal) { FeatureBadge(text: "Map Local") }
+            if kinds.contains(.script) { FeatureBadge(text: "Scripting") }
+            if model.systemProxy.isOn { FeatureBadge(text: "Proxy Overridden") }
         }
+    }
+
+    private var activeRuleKinds: Set<RuleKind> {
+        var kinds = Set<RuleKind>()
+        for folder in model.rules.folders where folder.enabled {
+            for rule in folder.rules where rule.enabled { kinds.insert(rule.kind) }
+        }
+        return kinds
     }
 }
 
-/// Shown before any traffic arrives: how to get some.
-private struct EmptyTrafficView: View {
-    let model: AppModel
-    @Environment(\.openWindow) private var openWindow
+private struct FeatureBadge: View {
+    let text: String
 
     var body: some View {
-        ContentUnavailableView {
-            Label("No traffic yet", systemImage: "antenna.radiowaves.left.and.right")
-        } description: {
-            VStack(spacing: 8) {
-                Text("Turn on System Proxy, then install the certificate in your simulator to see HTTPS.")
-                if let port = model.capture.port {
-                    Text("Or point a client at the proxy: curl -x http://127.0.0.1:\(String(port)) http://example.com")
-                        .font(.callout.monospaced())
-                        .textSelection(.enabled)
-                } else if case .failed(let message) = model.capture.status {
-                    Text(message).foregroundStyle(.red)
-                }
-                KeychainWaitNote(certificates: model.certificates)
-            }
-        } actions: {
-            HStack {
-                SystemProxyToggle(model: model)
-                Button("Install Certificate…") { openWindow(id: WindowID.simulatorCertificates) }
+        Text(text)
+            .font(.system(size: 11, weight: .semibold))
+            .padding(.horizontal, 7)
+            .frame(height: 18)
+            .background(Color.primary.opacity(0.14), in: .capsule)
+    }
+}
+
+/// Shown in the empty table before any traffic arrives: how to get some.
+private struct EmptyTrafficHint: View {
+    let capture: CaptureController
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Text("No requests yet")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(.secondary)
+            switch capture.status {
+            case .listening(let port):
+                Text("Turn on the system proxy in the toolbar, or point a client at Sniffer:")
+                    .font(.callout)
+                    .foregroundStyle(.tertiary)
+                Text("curl -x http://127.0.0.1:\(String(port)) http://example.com")
+                    .font(.callout.monospaced())
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            case .failed(let message):
+                Text(message).font(.callout).foregroundStyle(.red)
+            case .stopped:
+                EmptyView()
             }
         }
+        .padding(20)
     }
 }

@@ -9,31 +9,117 @@ nonisolated enum SidebarItem: Hashable, Sendable {
     case pinned(String)
     /// Grouped by `Client.displayName`; `nil` = unknown process.
     case client(String?)
+    /// One domain of one app (a child row under Apps).
+    case clientHost(String?, String)
     case host(String)
 }
 
+/// The type filter bar: protocol, then content type (like the request list of other proxies).
 nonisolated enum KindFilter: String, CaseIterable, Identifiable, Sendable {
-    case all, json, images, errors, failed
+    case all, http, https, websocket, json, form, xml, js, css, graphql, document, media, other
 
     var id: Self { self }
+
+    static let protocols: [KindFilter] = [.http, .https, .websocket]
+    static let contentTypes: [KindFilter] = [.json, .form, .xml, .js, .css, .graphql, .document, .media, .other]
 
     var title: String {
         switch self {
         case .all: "All"
-        case .json: "XHR / JSON"
-        case .images: "Images"
-        case .errors: "Errors"
-        case .failed: "Failed"
+        case .http: "HTTP"
+        case .https: "HTTPS"
+        case .websocket: "WebSocket"
+        case .json: "JSON"
+        case .form: "Form"
+        case .xml: "XML"
+        case .js: "JS"
+        case .css: "CSS"
+        case .graphql: "GraphQL"
+        case .document: "Document"
+        case .media: "Media"
+        case .other: "Other"
         }
     }
 
     var help: String {
         switch self {
         case .all: "Every request"
-        case .json: "JSON and XHR requests"
-        case .images: "Image responses"
-        case .errors: "Responses with status 4xx and 5xx"
-        case .failed: "Requests that failed: connection errors, TLS failures, closed early"
+        case .http: "Plain HTTP requests"
+        case .https: "HTTPS requests, decoded or not"
+        case .websocket: "WebSocket upgrades"
+        case .json: "JSON requests and responses"
+        case .form: "URL-encoded and multipart form requests"
+        case .xml: "XML responses"
+        case .js: "JavaScript responses"
+        case .css: "Stylesheets"
+        case .graphql: "GraphQL requests"
+        case .document: "HTML documents"
+        case .media: "Images, video, audio and fonts"
+        case .other: "Everything not in the types above"
+        }
+    }
+
+    /// Content kinds of one exchange, from its headers and URL. Cheap: a few header lookups.
+    static func contentKind(_ exchange: Exchange, meta: ExchangeMeta) -> KindFilter {
+        // GraphQL and forms first: both usually get JSON back.
+        let request = header("content-type", in: exchange.requestHeaders)?.lowercased() ?? ""
+        if request.contains("graphql") || meta.url.contains("graphql") { return .graphql }
+        if request.hasPrefix("application/x-www-form-urlencoded") || request.hasPrefix("multipart/form-data") { return .form }
+        if meta.isJSON { return .json }
+        let response = header("content-type", in: exchange.responseHeaders)?.lowercased() ?? ""
+        if response.contains("javascript") || response.contains("ecmascript") { return .js }
+        if response.hasPrefix("text/css") { return .css }
+        if response.hasPrefix("text/html") || response.contains("xhtml") { return .document }
+        if response.contains("xml") { return .xml }
+        if response.hasPrefix("image/") || response.hasPrefix("video/") || response.hasPrefix("audio/")
+            || response.hasPrefix("font/") || response.contains("font-woff") {
+            return .media
+        }
+        return .other
+    }
+
+    /// Header value by lowercase ASCII name, without Foundation's case-insensitive compare
+    /// (this runs for every row on each filter pass).
+    static func header(_ lowercaseName: String, in headers: [Header]) -> String? {
+        let wanted = lowercaseName.utf8
+        for header in headers where header.name.utf8.count == wanted.count {
+            var equal = true
+            for (byte, other) in zip(header.name.utf8, wanted) {
+                let lower = (0x41...0x5A).contains(byte) ? byte + 0x20 : byte
+                if lower != other {
+                    equal = false
+                    break
+                }
+            }
+            if equal { return header.value }
+        }
+        return nil
+    }
+
+    static func isWebSocket(_ exchange: Exchange) -> Bool {
+        if exchange.statusCode == 101 { return true }
+        return header("upgrade", in: exchange.requestHeaders)?.lowercased() == "websocket"
+    }
+}
+
+/// The status the list shows: an encrypted tunnel that completed counts as 200 (the server answered CONNECT).
+nonisolated func effectiveStatus(_ exchange: Exchange) -> Int? {
+    if exchange.kind == .tunnel, exchange.state == .completed { return 200 }
+    return exchange.statusCode
+}
+
+/// Status narrowing from the Filter row.
+nonisolated enum StatusFilter: String, CaseIterable, Identifiable, Sendable {
+    case any, success, errors, failed
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .any: "Any Status"
+        case .success: "2xx Success"
+        case .errors: "4xx and 5xx"
+        case .failed: "Failed"
         }
     }
 }
@@ -44,11 +130,12 @@ nonisolated struct TrafficFilter: Equatable, Sendable {
 
     var source: SidebarItem = .all
     var kind: KindFilter = .all
+    var status: StatusFilter = .any
     var method: String?
     var search = ""
 
     var isEmpty: Bool {
-        source == .all && kind == .all && method == nil && search.trimmingCharacters(in: .whitespaces).isEmpty
+        source == .all && kind == .all && status == .any && method == nil && search.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
     /// Parsed search: `status:4xx`, `status:404`, `method:post`, `host:x`; other words must appear in the
@@ -84,16 +171,30 @@ nonisolated struct TrafficFilter: Equatable, Sendable {
             guard DecodePolicy.matches(meta.host, pattern: pattern) else { return false }
         case .client(let name):
             guard meta.client == name else { return false }
+        case .clientHost(let name, let host):
+            guard meta.client == name, meta.host == host else { return false }
         case .host(let host):
             guard meta.host == host else { return false }
         }
         if let method, exchange.method != method { return false }
         switch kind {
         case .all: break
-        case .json:
-            guard meta.isJSON else { return false }
-        case .images:
-            guard meta.isImage else { return false }
+        case .http:
+            guard exchange.url.hasPrefix("http://") else { return false }
+        case .https:
+            guard exchange.url.hasPrefix("https://") else { return false }
+        case .websocket:
+            guard KindFilter.isWebSocket(exchange) else { return false }
+        default:
+            guard exchange.kind == .http, KindFilter.contentKind(exchange, meta: meta) == kind else {
+                // Encrypted tunnels have no content type: they count as Other.
+                return kind == .other && exchange.kind == .tunnel
+            }
+        }
+        switch status {
+        case .any: break
+        case .success:
+            guard let code = effectiveStatus(exchange), (200..<300).contains(code) else { return false }
         case .errors:
             guard let code = exchange.statusCode, code >= 400 else { return false }
         case .failed:
@@ -102,7 +203,7 @@ nonisolated struct TrafficFilter: Equatable, Sendable {
         if let method = query.method, !method.isEmpty, exchange.method != method { return false }
         if let host = query.host, !host.isEmpty, !meta.host.contains(host) { return false }
         if let prefix = query.statusPrefix, !prefix.isEmpty {
-            guard let code = exchange.statusCode, String(code).hasPrefix(prefix) else { return false }
+            guard let code = effectiveStatus(exchange), String(code).hasPrefix(prefix) else { return false }
         }
         for (word, needle) in zip(query.words, query.needles) where !Self.contains(exchange, meta, word, needle) {
             return false
@@ -174,6 +275,10 @@ final class TrafficListModel {
     private(set) var anyRules = false
     /// The count `rows` was filtered from.
     private(set) var total = 0
+    /// The request that arrived last in the whole store (unfiltered) when `rows` was built, and its arrival
+    /// position (never reused, so it only grows): Auto Select tells new arrivals from filter changes with it.
+    private(set) var newestID = 0
+    private(set) var newestPosition = -1
 
     @ObservationIgnored private var positions: [Int] = []
     @ObservationIgnored private var store: TrafficStore?
@@ -217,6 +322,7 @@ final class TrafficListModel {
         let filter = filter
         let revision = store.revision
         let epoch = store.epoch
+        let newest = (id: store.exchanges.last?.id ?? 0, position: store.meta.last?.position ?? -1)
         if !filterChanged, epoch == processedEpoch, let changes = store.changes(since: processedRevision, epoch: epoch) {
             Task {
                 let (appended, updated) = await Task.detached(priority: .userInitiated) {
@@ -226,7 +332,7 @@ final class TrafficListModel {
                     return (appended, updated)
                 }.value
                 merge(appended: appended, updated: updated)
-                finish(revision: revision, epoch: epoch)
+                finish(revision: revision, epoch: epoch, newest: newest)
             }
         } else {
             filterChanged = false
@@ -253,7 +359,7 @@ final class TrafficListModel {
                 anyRules = rows.contains { !$0.appliedRules.isEmpty }
                 pruneDropped()
                 generation += 1
-                finish(revision: revision, epoch: epoch)
+                finish(revision: revision, epoch: epoch, newest: newest)
             }
         }
     }
@@ -308,7 +414,11 @@ final class TrafficListModel {
         return true
     }
 
-    private func finish(revision: Int, epoch: Int) {
+    private func finish(revision: Int, epoch: Int, newest: (id: Int, position: Int)) {
+        if newest.position > newestPosition {
+            newestID = newest.id
+            newestPosition = newest.position
+        }
         processedRevision = revision
         processedEpoch = epoch
         total = store?.exchanges.count ?? 0

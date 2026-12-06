@@ -1,9 +1,13 @@
 import SwiftUI
 
 /// The System Proxy switch. When the helper isn't installed yet, it explains the one admin prompt first.
+/// `.icon` is the toolbar form: an icon button, tinted while the system proxy points to Sniffer.
 struct SystemProxyToggle: View {
+    enum Style { case toggle, icon }
+
     let model: AppModel
     var showsLabel = true
+    var style: Style = .toggle
 
     @State private var confirmingInstall = false
     @State private var showingError = false
@@ -30,13 +34,8 @@ struct SystemProxyToggle: View {
                     }
                 }
             }
-            Toggle(isOn: Binding(get: { proxy.showsOn }, set: { _ in flip() })) {
-                Text("System Proxy")
-            }
-            .toggleStyle(.switch)
-            .controlSize(.small)
-            .labelsHidden(!showsLabel)
-            // Not disabled while a flip is applied: dimming the switch for a split second reads as flicker.
+            control
+            // Not disabled while a flip is applied: dimming it for a split second reads as flicker.
             .disabled(proxy.state == .checking || proxy.state == .working || !model.capture.isListening)
             .help(helpText)
             .accessibilityLabel("System Proxy")
@@ -48,6 +47,24 @@ struct SystemProxyToggle: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(SetupCopy.helperInstall)
+        }
+    }
+
+    @ViewBuilder
+    private var control: some View {
+        switch style {
+        case .toggle:
+            Toggle(isOn: Binding(get: { proxy.showsOn }, set: { _ in flip() })) {
+                Text("System Proxy")
+            }
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .labelsHidden(!showsLabel)
+        case .icon:
+            Button(action: flip) {
+                Label("System Proxy", systemImage: proxy.showsOn ? "network.badge.shield.half.filled" : "network")
+            }
+            .foregroundStyle(proxy.showsOn ? Color.accentColor : Color.primary)
         }
     }
 
@@ -106,7 +123,7 @@ private extension View {
     }
 }
 
-/// Explanations shared by the toggle and the certificate windows.
+/// Explanations shared by the toggle, the Setup window and the first-run sheet.
 enum SetupCopy {
     static let helperInstall = """
     Sniffer installs a small helper that turns the Mac's system proxy on and off. \
@@ -122,6 +139,11 @@ enum SetupCopy {
     static let simulator = """
     Simulator apps go through the Mac's proxy, but they trust only their own certificate store. \
     Install the certificate once per simulator to decode its HTTPS traffic.
+    """
+
+    static let decoding = """
+    Sniffer decodes HTTPS only for the domains listed here; everything else passes through encrypted. \
+    Excluded domains (Apple services that pin their certificates) are never decoded.
     """
 }
 
