@@ -15,7 +15,14 @@ Shape: one main window — sidebar (apps / domains), request list, detail pane (
 8. **Rules (smart rewriting)** — the main reason the app exists; added to MVP by the owner 2026-12-06.
    - **Folders of rules**: rules live in folders (e.g. «Sprava — paywall states», «Coach — empty day»). A folder and each rule switch on/off with one toggle. Stored as plain files on disk (`~/Library/Application Support/Sniffer/Rules/<folder>/`: a JSON per rule + body files), so they can be edited by hand and kept in git.
    - **Map Local**: URL pattern (wildcard or regex, method optional) → answer from a local file: status, headers, body. The request never reaches the server. Body file opens in the default editor; edits apply live.
-   - **Scripting**: JavaScript (JavaScriptCore) with `onRequest(req)` / `onResponse(req, res)` hooks per URL pattern: change URL, headers, query, JSON body, status; add delay. Built-in editor with sample request to test the script, `console.log` into the app's own log pane.
+   - **Scripting**: JavaScript (JavaScriptCore), hooks per URL pattern. Must cover multi-step flows such as 2FA, not just one-off edits:
+     - `onRequest(req, ctx)` sees method, URL, path, query, headers (case-insensitive), body (`req.json()`). It may change the request and let it go on, or **return a response itself** (`{ status, headers, json | body }`) so the request never reaches the server.
+     - `onResponse(req, res, ctx)` changes status, headers, body of the real response.
+     - `ctx.state` — memory kept between requests per rule (e.g. "first PATCH already seen"), with a reset button in the app.
+     - Helpers: `jwt.sign(payload, { alg })` (new token with any claims and a dummy signature), `jwt.edit(token, changes)` (keep a real token's header and signature, change only the payload claims), `jwt.decode(token)`. Apps don't hold the signing key, so they accept both; a backend that checks the signature rejects both, `base64`, `now()`, `uuid()`, `delay(ms)`.
+     - Built-in editor, test on a captured request, `console.log` into the app's own log pane.
+     - Example — turn a real response into a 2FA challenge: the backend answers the first `PATCH /profile` (no 2FA header) with `200`; `onResponse` replaces it with `401` + a JWT in the body; the retried `PATCH` with `X-2FA-Token` passes through and the real `200` reaches the app.
+     - Example — fully mocked 2FA: first `PATCH /profile` gets `401` + a JWT in the body; a repeated `PATCH` with `X-2FA-Token` gets `200` (answered by the script, or forwarded with the header stripped).
    - **Create from traffic**: right-click a captured request → «Map Local…» / «Script…» prefills the pattern and the current response.
    - Rewritten requests are marked in the list (badge with the rule name).
 9. **Local MCP server — an agent sets up rules for the owner** (owner request 2026-12-06).

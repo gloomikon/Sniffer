@@ -1,3 +1,4 @@
+import Foundation
 import NIOCore
 
 /// Shared state of one CONNECT tunnel. Both glue handlers live on the same event loop, so no locking.
