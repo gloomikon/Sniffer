@@ -12,7 +12,6 @@ struct MainView: View {
     @State private var filter = TrafficFilter()
     @State private var selection: Exchange.ID?
     @State private var actions: ExchangeActions
-    @State private var showingSetup = false
     @FocusState private var searchFocused: Bool
     @Environment(\.openWindow) private var openWindow
 
@@ -39,6 +38,7 @@ struct MainView: View {
                 SelectedExchangeView(store: model.capture.store, selection: selection, actions: actions)
                     .frame(minHeight: 160, idealHeight: 320)
             }
+            .safeAreaInset(edge: .top, spacing: 0) { HelperBanner(model: model, router: router) }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
                     NoticeBar(actions: actions)
@@ -55,13 +55,9 @@ struct MainView: View {
         .onAppear {
             actions.openWindow = openWindow
             list.attach(model.capture.store)
-            checkFirstRun()
         }
         .onChange(of: filter) { list.setFilter(filter) }
         .onChange(of: model.capture.store.epoch) { selection = nil }
-        .sheet(isPresented: $showingSetup, onDismiss: { router.setupSheetSeen = true }) {
-            SetupSheet(model: model)
-        }
         .alert("Couldn't create the rule", isPresented: Binding(get: { actions.errorMessage != nil }, set: { if !$0 { actions.errorMessage = nil } })) {
             Button("OK") {}
         } message: {
@@ -101,25 +97,6 @@ struct MainView: View {
             }
             .help("Open Rules (⇧⌘R)")
         }
-        ToolbarItem {
-            Button {
-                openWindow(id: WindowID.setup)
-            } label: {
-                Label("Setup", systemImage: "checklist")
-            }
-            .help("Proxy helper, certificate and decoding setup")
-        }
-    }
-
-    /// First launch: walk through setup once, unless the certificate is already trusted somewhere.
-    /// Shown even while the certificate is still loading (that can wait on a Keychain prompt).
-    private func checkFirstRun() {
-        guard !router.setupSheetSeen, !showingSetup else { return }
-        let certificates = model.certificates
-        if certificates.status == .ready, certificates.trustedOnMac || !certificates.installedSimulators.isEmpty {
-            return
-        }
-        showingSetup = true
     }
 }
 
@@ -293,7 +270,6 @@ private struct StatusBar: View {
                 Label("Agent access on", systemImage: "sparkles")
             }
             Spacer()
-            Text(decodeText)
         }
         .font(.caption)
         .foregroundStyle(.secondary)
@@ -310,12 +286,6 @@ private struct StatusBar: View {
         case .checking, .working: "System proxy…"
         case .failed: "System proxy error"
         }
-    }
-
-    private var decodeText: String {
-        let policy = model.certificates.policy
-        if policy.decodeAll { return "Decoding all HTTPS" }
-        return policy.hosts.count == 1 ? "Decoding 1 domain" : "Decoding \(policy.hosts.count) domains"
     }
 }
 
@@ -342,7 +312,7 @@ private struct EmptyTrafficView: View {
         } actions: {
             HStack {
                 SystemProxyToggle(model: model)
-                Button("Open Setup…") { openWindow(id: WindowID.setup) }
+                Button("Install Certificate…") { openWindow(id: WindowID.simulatorCertificates) }
             }
         }
     }

@@ -38,8 +38,23 @@ final class AppModel {
         applyMCP()
         // The certificate load can wait on a macOS Keychain prompt (after each rebuild): don't block the rest on it.
         async let certificate: Void = certificates.load()
-        async let proxy: Void = systemProxy.refresh()
-        _ = await (certificate, proxy)
+        await systemProxy.refresh()
+        await overrideSystemProxyIfOptedIn()
+        await certificate
+    }
+
+    /// "Automatically override system proxy" (turned on by finishing onboarding): point the Mac at Sniffer once
+    /// the listener is up. Never installs the helper by itself; quitting restores the previous settings.
+    private func overrideSystemProxyIfOptedIn() async {
+        guard settings.autoOverrideSystemProxy, let port = capture.port else { return }
+        switch systemProxy.state {
+        case .off:
+            await systemProxy.enable(port: port)
+        case .on(let current) where current != port:
+            await systemProxy.enable(port: port)
+        default:
+            break
+        }
     }
 
     /// Starts or stops the control socket to match the setting.
@@ -115,7 +130,13 @@ final class AppSettings {
         didSet { defaults.set(agentMayEnableRules, forKey: "agentMayEnableRules") }
     }
 
+    /// On: Sniffer turns the system proxy on at launch (when the helper is installed). Set by finishing onboarding.
+    var autoOverrideSystemProxy: Bool {
+        didSet { defaults.set(autoOverrideSystemProxy, forKey: "autoOverrideSystemProxy") }
+    }
+
     init() {
+        autoOverrideSystemProxy = defaults.bool(forKey: "autoOverrideSystemProxy")
         let saved = defaults.integer(forKey: "port")
         port = (1024...65535).contains(saved) ? saved : ProxyServer.defaultPort
         mcpEnabled = defaults.bool(forKey: "mcpEnabled")

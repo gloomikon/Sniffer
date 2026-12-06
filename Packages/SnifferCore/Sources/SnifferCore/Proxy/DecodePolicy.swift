@@ -8,6 +8,8 @@ public struct DecodePolicy: Sendable, Codable, Hashable {
     public var hosts: [String]
     /// Never decoded, even with `decodeAll`: services that pin certificates and break when decoded.
     public var excluded: [String]
+    /// Client apps whose hosts are all decoded (display name or bundle id). Matching lives with the proxy core.
+    public var apps: [String] = []
 
     public static let appleDomains = [
         "*.apple.com", "*.icloud.com", "*.icloud-content.com", "*.mzstatic.com", "*.apple-cloudkit.com",
@@ -18,6 +20,17 @@ public struct DecodePolicy: Sendable, Codable, Hashable {
         self.decodeAll = decodeAll
         self.hosts = hosts
         self.excluded = excluded
+    }
+
+    private enum CodingKeys: String, CodingKey { case decodeAll, hosts, excluded, apps }
+
+    /// Policies saved before `apps` existed still decode.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        decodeAll = try c.decodeIfPresent(Bool.self, forKey: .decodeAll) ?? false
+        hosts = try c.decodeIfPresent([String].self, forKey: .hosts) ?? []
+        excluded = try c.decodeIfPresent([String].self, forKey: .excluded) ?? DecodePolicy.appleDomains
+        apps = try c.decodeIfPresent([String].self, forKey: .apps) ?? []
     }
 
     public func shouldDecode(_ host: String) -> Bool {
