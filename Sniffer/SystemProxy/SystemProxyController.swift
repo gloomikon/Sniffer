@@ -16,6 +16,8 @@ final class SystemProxyController {
     }
 
     private(set) var state = State.checking
+    /// A network service uses a PAC file or auto-discovery: that can route traffic around Sniffer.
+    private(set) var pacEnabled = false
     private let client = HelperClient()
 
     init() {
@@ -37,6 +39,7 @@ final class SystemProxyController {
         }
         do {
             let status = try await client.status()
+            pacEnabled = status.pacEnabled
             state = status.proxyEnabled ? .on(port: status.port ?? 0) : .off
         } catch {
             state = .failed(error.localizedDescription)

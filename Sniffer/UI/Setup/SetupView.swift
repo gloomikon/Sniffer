@@ -80,6 +80,13 @@ private struct HelperSection: View {
                     .foregroundStyle(.red)
                     .textSelection(.enabled)
             }
+            if proxy.pacEnabled {
+                Label("A proxy auto-config (PAC) file is on for this network. It can send traffic around Sniffer; "
+                      + "if requests don't show up, check System Settings → Network → Details → Proxies.",
+                      systemImage: "exclamationmark.triangle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
             if proxy.isOn || proxy.state == .off {
                 LabeledContent("System proxy") {
                     SystemProxyToggle(model: model, showsLabel: false)
