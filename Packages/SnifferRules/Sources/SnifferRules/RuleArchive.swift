@@ -266,7 +266,10 @@ extension RuleStore {
                     rule.id = UUID().uuidString
                     rule.order = index
                     rule.enabled = false
-                    // Kept as is: an import may only make a rule more restricted (agent rules can't redirect hosts).
+                    // Imported rules belong to the owner, who reviews them: an "agent" mark from the archive
+                    // would let the receiver's MCP agent edit or switch them. (The mark's host restriction
+                    // isn't kept either: the archive's author sets it, so it can't be relied on.)
+                    rule.createdBy = .user
                     rule.imported = RuleImportInfo(date: now, source: source, enabledInArchive: preview.rule.enabled)
                     try Self.validate(rule)
                     let fileName = Self.uniqueName(base: Self.slug(rule.name, fallback: "rule"), suffix: Self.ruleSuffix, in: staging)

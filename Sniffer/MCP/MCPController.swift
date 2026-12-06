@@ -152,13 +152,10 @@ nonisolated struct AppControlHandler: ControlHandler {
             if let rule = store.snapshot.rule(id: p.id), rule.needsReview {
                 throw ControlError.refused("\"\(rule.name)\" was imported from an archive and waits for the owner's review in Sniffer's Rules window.")
             }
-            if p.enabled {
-                let rule = try Self.agentRule(p.id, in: store)
-                guard await bridge.agentMayEnableRules else {
-                    throw ControlError.refused("The owner hasn't allowed agents to enable rules. Ask them to turn \"\(rule.name)\" on in Sniffer's Rules window.")
-                }
-            } else if store.snapshot.rule(id: p.id) == nil {
-                throw ControlError.notFound("No rule \(p.id).")
+            // Owner rules are read-only to agents, switching them off included.
+            let rule = try Self.agentRule(p.id, in: store)
+            if p.enabled, await !bridge.agentMayEnableRules {
+                throw ControlError.refused("The owner hasn't allowed agents to enable rules. Ask them to turn \"\(rule.name)\" on in Sniffer's Rules window.")
             }
             try store.setRuleEnabled(id: p.id, p.enabled)
             return try JSONValue(encoding: try ruleDTO(p.id, store: store, masker: masker))

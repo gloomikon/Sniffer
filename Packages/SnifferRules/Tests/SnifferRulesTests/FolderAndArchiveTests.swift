@@ -186,12 +186,14 @@ import Testing
         #expect(f.store.snapshot.folder(id: f.folder.id)?.rules.count == 4)
     }
 
-    @Test func importKeepsAgentMark() throws {
+    @Test func importedRulesBelongToTheOwner() throws {
+        // An archive's "agent" mark would let the receiver's MCP agent edit and toggle the rule: it is dropped.
         let f = try Fixture()
         try f.store.createRule(Rule(name: "Agent", kind: .script, pattern: "*", createdBy: .agent), inFolder: f.folder.id, content: Data("//".utf8))
         let other = try Fixture()
         let folder = try other.store.importArchive(try RuleArchive.read(try f.store.exportFolder(id: f.folder.id)), source: "a")
-        #expect(folder.rules.first?.createdBy == .agent)
+        #expect(folder.rules.first?.createdBy == .user)
+        #expect(other.store.snapshot.folders.first { $0.id == folder.id }?.rules.first?.createdBy == .user)
     }
 
     @Test func exportHoldsOnlyReferencedFiles() throws {
@@ -251,6 +253,11 @@ import Testing
         } catch {
             #expect(String(describing: error).localizedCaseInsensitiveContains(fragment), "\(error)", sourceLocation: sourceLocation)
         }
+    }
+
+    @Test func rejectsManifestAsContentFile() throws {
+        let rule = #"{"id":"R","kind":"mapLocal","pattern":"*","mapLocal":{"status":200,"bodyFile":"manifest.json"}}"#
+        rejects(try archive([ZipArchive.Entry(path: "r.rule.json", data: Data(rule.utf8))]), "manifest")
     }
 
     @Test func rejectsPathTraversal() throws {

@@ -12,11 +12,11 @@ import Foundation
 /// - **Agent rules start disabled.** `create_map_local` / `create_script` create rules with
 ///   `enabled = false`, `createdBy = .agent`.
 /// - **`toggle_rule` enabling** is refused (`ControlError.refused`) unless the owner allowed agents to
-///   enable rules (`agentMayEnableRules`). Disabling is always allowed.
+///   enable rules (`agentMayEnableRules`). Disabling an agent rule is always allowed.
 /// - **`update_rule`** that changes `source`, `pattern`, `pattern_kind`, `method`, `status`, `headers` or
 ///   `body` of an enabled rule re-disables it unless `agentMayEnableRules`. Reject values that contain a
 ///   mask placeholder (`SecretMasker.isMasked`).
-/// - **Owner rules are read-only to the agent**: `update_rule`, `delete_rule` and enabling `toggle_rule`
+/// - **Owner rules are read-only to the agent**: `update_rule`, `delete_rule` and `toggle_rule` (either way)
 ///   on a rule with `createdBy == .user` throw `ControlError.refused`.
 public protocol ControlHandler: Sendable {
     /// - Parameters:
