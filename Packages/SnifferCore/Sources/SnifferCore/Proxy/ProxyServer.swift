@@ -2,6 +2,7 @@ import Foundation
 import NIOCore
 import NIOHTTP1
 import NIOPosix
+import NIOSSL
 import Synchronization
 
 /// Local HTTP proxy: forwards plain HTTP requests (recording them) and tunnels CONNECT (HTTPS) opaquely.
@@ -16,11 +17,83 @@ public final class ProxyServer: Sendable {
     private let sink: EventSink
     private let lastID = Mutex(0)
     private let serverChannel = Mutex<Channel?>(nil)
+    private let interception = Mutex(Interception())
+    private let upstreamTrustRoots: NIOSSLTrustRoots
+    private let upstreamTLS = Mutex<NIOSSLContext?>(nil)
+    private let clientResolver: ClientResolver?
 
-    public init(port: Int = ProxyServer.defaultPort, sink: @escaping EventSink) {
+    /// What to decode inside CONNECT tunnels, and how to rewrite traffic. Changes apply to new connections.
+    public struct Interception: Sendable {
+        /// Signs leaf certificates. Without it every CONNECT stays an opaque tunnel.
+        public var authority: CertificateAuthority?
+        /// Hosts whose HTTPS is decoded (the rest are tunnelled untouched).
+        public var shouldDecode: @Sendable (String) -> Bool
+        /// Rules (Map Local, scripts). Nil: traffic passes unchanged.
+        public var interceptor: (any TrafficInterceptor)?
+
+        public init(
+            authority: CertificateAuthority? = nil,
+            shouldDecode: @escaping @Sendable (String) -> Bool = { _ in false },
+            interceptor: (any TrafficInterceptor)? = nil
+        ) {
+            self.authority = authority
+            self.shouldDecode = shouldDecode
+            self.interceptor = interceptor
+        }
+    }
+
+    /// - Parameter upstreamTrustRoots: roots used to verify real servers. Tests pass their own; the app keeps the system's.
+    public init(
+        port: Int = ProxyServer.defaultPort,
+        upstreamTrustRoots: NIOSSLTrustRoots = .default,
+        resolvesClients: Bool = false,
+        sink: @escaping EventSink
+    ) {
+        self.clientResolver = resolvesClients ? ClientResolver() : nil
         self.port = port
         self.sink = sink
+        self.upstreamTrustRoots = upstreamTrustRoots
         self.group = MultiThreadedEventLoopGroup(numberOfThreads: 2)
+    }
+
+    public func setInterception(_ value: Interception) {
+        interception.withLock { $0 = value }
+    }
+
+    public func updateInterception(_ change: (inout Interception) -> Void) {
+        interception.withLock { change(&$0) }
+    }
+
+    /// Finds the process behind a connection (off the event loop). Nil when resolution is off.
+    func resolveClient(sourcePort: Int, completion: @escaping @Sendable (Client?) -> Void) {
+        guard let clientResolver, let proxyPort = boundPort else { return }
+        clientResolver.resolve(sourcePort: sourcePort, proxyPort: proxyPort, completion: completion)
+    }
+
+    /// The CA to decode `host` with, or nil to tunnel it.
+    func decodingAuthority(for host: String) -> CertificateAuthority? {
+        interception.withLock { value in
+            guard let authority = value.authority, value.shouldDecode(host) else { return nil }
+            return authority
+        }
+    }
+
+    var interceptor: (any TrafficInterceptor)? {
+        interception.withLock { $0.interceptor }
+    }
+
+    /// TLS client context for real servers: full certificate verification, never relaxed.
+    func upstreamTLSContext() throws -> NIOSSLContext {
+        try upstreamTLS.withLock { cached in
+            if let cached { return cached }
+            var configuration = TLSConfiguration.makeClientConfiguration()
+            configuration.trustRoots = upstreamTrustRoots
+            configuration.certificateVerification = .fullVerification
+            configuration.applicationProtocols = ["http/1.1"]
+            let context = try NIOSSLContext(configuration: configuration)
+            cached = context
+            return context
+        }
     }
 
     public enum StartError: Error, LocalizedError {

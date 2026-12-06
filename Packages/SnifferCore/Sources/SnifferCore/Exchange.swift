@@ -38,6 +38,11 @@ public struct Exchange: Sendable, Identifiable, Hashable {
     public var bytesUp: Int
     public var bytesDown: Int
 
+    /// Names of the rules that changed or answered this exchange.
+    public var appliedRules: [String]
+    /// The process that opened the connection, when known.
+    public var client: Client?
+
     public init(id: Int, kind: Kind, startedAt: Date, method: String, url: String, host: String, port: Int) {
         self.id = id
         self.kind = kind
@@ -55,6 +60,8 @@ public struct Exchange: Sendable, Identifiable, Hashable {
         self.duration = nil
         self.bytesUp = 0
         self.bytesDown = 0
+        self.appliedRules = []
+        self.client = nil
     }
 }
 
@@ -86,5 +93,30 @@ public struct Body: Sendable, Hashable {
         let room = Body.captureLimit - data.count
         guard room > 0 else { return }
         data.append(contentsOf: bytes.prefix(room))
+    }
+}
+
+/// Who opened a proxied connection.
+public struct Client: Sendable, Hashable {
+    public var pid: Int32
+    /// App or process name, e.g. "MyApp".
+    public var name: String
+    /// Simulator device name ("iPhone 17 Pro"), nil for Mac processes.
+    public var device: String?
+    public var bundleIdentifier: String?
+    public var executablePath: String
+
+    public init(pid: Int32, name: String, device: String?, bundleIdentifier: String?, executablePath: String) {
+        self.pid = pid
+        self.name = name
+        self.device = device
+        self.bundleIdentifier = bundleIdentifier
+        self.executablePath = executablePath
+    }
+
+    /// "iPhone 17 Pro → MyApp" or "Safari".
+    public var displayName: String {
+        if let device { return "\(device) → \(name)" }
+        return name
     }
 }

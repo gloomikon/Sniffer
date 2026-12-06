@@ -3,6 +3,13 @@ import Foundation
 /// Where a proxied request goes, parsed from an absolute-form URI (`http://host:port/path?q`)
 /// or a CONNECT authority (`host:port`).
 struct ProxyTarget: Equatable, Sendable {
+    enum Scheme: String, Sendable {
+        case http, https
+
+        var defaultPort: Int { self == .http ? 80 : 443 }
+    }
+
+    var scheme: Scheme = .http
     var host: String
     var port: Int
     /// Origin-form request target sent upstream: path plus query, never empty. Kept byte-for-byte (no re-encoding).
@@ -11,22 +18,34 @@ struct ProxyTarget: Equatable, Sendable {
     /// Value for the `Host` header: port only when it is not the scheme default.
     var hostHeader: String {
         let shownHost = host.contains(":") ? "[\(host)]" : host
-        return port == 80 ? shownHost : "\(shownHost):\(port)"
+        return port == scheme.defaultPort ? shownHost : "\(shownHost):\(port)"
     }
 
-    /// Parses `http://user@host:port/path?query#fragment`. Only the `http` scheme is accepted:
-    /// HTTPS arrives as CONNECT.
-    init?(absoluteURI uri: String) {
-        guard let schemeEnd = uri.range(of: "://") else { return nil }
-        guard uri[..<schemeEnd.lowerBound].lowercased() == "http" else { return nil }
+    /// Full URL as shown in the list: `https://host/path`.
+    var url: String { "\(scheme.rawValue)://\(hostHeader)\(path)" }
+
+    init(scheme: Scheme, host: String, port: Int, path: String) {
+        self.scheme = scheme
+        self.host = host
+        self.port = port
+        self.path = path
+    }
+
+    /// Parses `http://user@host:port/path?query#fragment`. Only `allowed` schemes are accepted:
+    /// plain proxy requests are `http` (HTTPS arrives as CONNECT); inside a decoded tunnel `https`.
+    init?(absoluteURI uri: String, allowed: Set<Scheme> = [.http]) {
+        guard let schemeEnd = uri.range(of: "://"),
+              let scheme = Scheme(rawValue: uri[..<schemeEnd.lowerBound].lowercased()),
+              allowed.contains(scheme) else { return nil }
         let rest = uri[schemeEnd.upperBound...]
         let authorityEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
-        guard let (host, port) = ProxyTarget.parseAuthority(String(rest[..<authorityEnd]), defaultPort: 80) else {
+        guard let (host, port) = ProxyTarget.parseAuthority(String(rest[..<authorityEnd]), defaultPort: scheme.defaultPort) else {
             return nil
         }
         var path = String(rest[authorityEnd...])
         if let hash = path.firstIndex(of: "#") { path = String(path[..<hash]) }
         if path.isEmpty || path.first == "?" { path = "/" + path }
+        self.scheme = scheme
         self.host = host
         self.port = port
         self.path = path

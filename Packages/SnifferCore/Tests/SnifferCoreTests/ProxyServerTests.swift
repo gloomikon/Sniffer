@@ -160,7 +160,7 @@ struct ProxyServerTests {
 
 // MARK: - Harness
 
-private struct Harness {
+struct Harness {
     let proxyPort: Int
     let originPort: Int
     let echoPort: Int
@@ -181,13 +181,13 @@ private struct Harness {
     }
 }
 
-private final class EventLog: Sendable {
+final class EventLog: Sendable {
     private let items = Mutex<[Exchange]>([])
     var all: [Exchange] { items.withLock { $0 } }
     func add(_ exchange: Exchange) { items.withLock { $0.append(exchange) } }
 }
 
-private func withHarness(_ body: (Harness) async throws -> Void) async throws {
+func withHarness(_ body: (Harness) async throws -> Void) async throws {
     let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
     let origin = try await TestServers.origin(group: group)
     let echo = try await TestServers.echo(group: group)
@@ -213,7 +213,7 @@ private func withHarness(_ body: (Harness) async throws -> Void) async throws {
     try await group.shutdownGracefully()
 }
 
-private enum TestServers {
+enum TestServers {
     /// `/until-close` answers HTTP/1.0 with no length (body ends at close); anything else echoes method, URI and body.
     static func origin(group: EventLoopGroup) async throws -> Channel {
         try await ServerBootstrap(group: group)
@@ -251,7 +251,7 @@ private enum TestServers {
     }
 }
 
-private final class OriginHandler: ChannelInboundHandler {
+final class OriginHandler: ChannelInboundHandler {
     typealias InboundIn = HTTPServerRequestPart
     typealias OutboundOut = HTTPServerResponsePart
 
@@ -324,7 +324,7 @@ private final class EchoOnceHandler: ChannelInboundHandler {
 }
 
 /// Writes raw bytes and returns everything received until the server closes the connection.
-private enum RawClient {
+enum RawClient {
     static func exchange(_ raw: String, port: Int, group: EventLoopGroup) async throws -> String {
         let collector = CollectHandler()
         let channel = try await ClientBootstrap(group: group)
