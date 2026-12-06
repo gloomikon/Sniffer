@@ -10,6 +10,9 @@ struct ExchangeTableView: NSViewRepresentable {
     let generation: Int
     /// Select the newest request whenever one arrives.
     let autoSelect: Bool
+    /// The request that arrived last in the store (unfiltered) and its arrival position, for Auto Select.
+    let storeNewestID: Int
+    let storeNewestPosition: Int
     @Binding var selection: Exchange.ID?
     let actions: ExchangeActions
 
@@ -163,7 +166,7 @@ struct ExchangeTableView: NSViewRepresentable {
         private var generation = -1
         private var updatingSelection = false
         private var applyScheduled = false
-        private var newestID = 0
+        private var newestPosition = -1
 
         private static let hiddenKey = "ExchangeTable.v3.hiddenColumns"
 
@@ -246,10 +249,11 @@ struct ExchangeTableView: NSViewRepresentable {
             table.reloadData()
             syncSelection(scroll: false)
             updatingSelection = false
-            let newest = source.last?.id ?? 0
-            // Ids restart at 1 when the proxy restarts (port change) or after a clear.
-            if newest < newestID { newestID = newest }
-            if parent.autoSelect, newest > newestID, let index = rows.firstIndex(where: { $0.id == newest }) {
+            // An arrival is a new last position in the whole store, not in the filtered rows: widening the
+            // filter isn't one. Positions are never reused, so clears and proxy restarts need no reset.
+            let newest = parent.storeNewestID
+            let arrived = parent.storeNewestPosition > newestPosition
+            if parent.autoSelect, arrived, let index = rows.firstIndex(where: { $0.id == newest }) {
                 // Auto Select: jump to the request that just arrived.
                 table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
                 table.scrollRowToVisible(index)
@@ -259,7 +263,7 @@ struct ExchangeTableView: NSViewRepresentable {
                 // Follow new traffic only in arrival order and when the list was already scrolled to the end.
                 table.scrollRowToVisible(rows.count - 1)
             }
-            newestID = newest
+            newestPosition = max(newestPosition, parent.storeNewestPosition)
         }
 
         private func followsTail(_ descriptors: [NSSortDescriptor]) -> Bool {
@@ -280,7 +284,7 @@ struct ExchangeTableView: NSViewRepresentable {
             case .url: return ordered { $0.url }
             case .client: return ordered { $0.client?.listName ?? "" }
             case .method: return ordered { $0.method }
-            case .status: return ordered { $0.statusCode ?? -1 }
+            case .status: return ordered { effectiveStatus($0) ?? -1 }
             case .time: return ordered { $0.startedAt }
             case .duration: return ordered { $0.duration ?? -1 }
             case .request: return ordered { $0.kind == .tunnel ? $0.bytesUp : $0.requestBody.totalSize }

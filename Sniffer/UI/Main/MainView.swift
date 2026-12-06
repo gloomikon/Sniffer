@@ -168,6 +168,8 @@ private struct TrafficTable: View {
             rows: list.rows,
             generation: list.generation,
             autoSelect: autoSelect,
+            storeNewestID: list.newestID,
+            storeNewestPosition: list.newestPosition,
             selection: $selection,
             actions: actions
         )
