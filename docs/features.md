@@ -21,13 +21,13 @@ Shape: one main window — sidebar (apps / domains), request list, detail pane (
 9. **Local MCP server — an agent sets up rules for the owner** (owner request 2026-12-06).
    - A small stdio binary inside the app bundle (`Sniffer.app/Contents/MacOS/sniffer-mcp`), added to Claude Code with `claude mcp add sniffer -- <path>`. It talks to the running app over a local Unix socket in the app's container (owner-only permissions). Nothing listens on the network.
    - Tools: `list_requests` (filter by host/app/status), `get_request` (one exchange), `list_rules`, `create_map_local`, `create_script`, `update_rule`, `toggle_rule` / `toggle_folder`, `test_script` (run a script on a captured request, return the result + log).
-   - Example: «сделай так, чтобы MyApp думала, что у меня премиум» → agent finds `/api/subscription`, writes a script rule in folder «MyApp — states», tests it on the last captured response, turns it on.
+   - Example: “make MyApp think I have premium” → agent finds `/api/subscription`, writes a script rule in folder «MyApp — states», tests it on the last captured response, turns it on.
    - Safety: the agent's model provider sees whatever the tools return. `Authorization`, `Cookie`, `Set-Cookie` and token-like fields are masked by default; full values only after the owner flips «Show secrets to agent» in the app. Rules made by the agent get an «agent» badge and land switched off unless the owner allows auto-enable. The MCP switch is off by default; one toggle in Settings.
 
 ## Decisions (2026-12-06)
 
 - **iOS Simulator is the primary target.** The simulator has no network stack of its own: its apps go through the Mac's system proxy. So the system proxy is the main capture path for both the simulator and Mac apps.
-- **System proxy via a privileged helper** (SMAppService + XPC): admin password once, then on/off without prompts. Previous proxy settings are saved and restored on stop, quit and next launch after a crash.
+- **System proxy via a privileged helper** (root launch daemon installed from the app; no Apple signing needed): admin password once, then on/off without prompts. Previous proxy settings are saved and restored on stop, quit and next launch after a crash.
 - **HTTPS in the simulator:** root CA goes into every booted simulator with `xcrun simctl keychain <udid> add-root-cert`, by explicit action, with an undo. Newly booted simulators are offered the same.
 - **Source attribution:** each connection is mapped to its process (PID → executable path). Paths under `CoreSimulator/Devices/<udid>` show as «<device name> → <app>»; the rest as Mac apps.
 - **Known limit:** apps with certificate pinning or their own network stack may bypass the proxy. Fix later via a Network Extension (transparent proxy).
