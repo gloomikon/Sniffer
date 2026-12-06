@@ -1,0 +1,175 @@
+import SnifferCore
+import SwiftUI
+
+struct SettingsView: View {
+    let model: AppModel
+
+    var body: some View {
+        TabView {
+            Tab("General", systemImage: "gearshape") {
+                GeneralSettings(model: model)
+                    .frame(height: 230)
+            }
+            Tab("Agent", systemImage: "sparkles") {
+                AgentSettings(model: model)
+                    .frame(height: 600)
+            }
+        }
+        .frame(width: 540)
+    }
+}
+
+private struct GeneralSettings: View {
+    let model: AppModel
+    @State private var portText = ""
+    @State private var applying = false
+
+    private var parsedPort: Int? {
+        Int(portText.trimmingCharacters(in: .whitespaces)).flatMap { (1024...65535).contains($0) ? $0 : nil }
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Proxy port") {
+                    HStack {
+                        TextField("Port", text: $portText, prompt: Text(String(ProxyServer.defaultPort)))
+                            .labelsHidden()
+                            .frame(width: 80)
+                            .monospacedDigit()
+                            .onSubmit(apply)
+                        Button("Apply", action: apply)
+                            .disabled(parsedPort == nil || parsedPort == model.capture.port || applying)
+                            .accessibilityLabel("Apply proxy port")
+                        if applying { ProgressView().controlSize(.small) }
+                    }
+                }
+                if let error = model.portChangeError {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
+                if !portText.isEmpty, parsedPort == nil {
+                    Text("Use a port between 1024 and 65535.")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                }
+                switch model.capture.status {
+                case .listening(let port):
+                    Text("Listening on 127.0.0.1:\(String(port)). If the system proxy is on, it follows the new port.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                case .stopped:
+                    Text("Not listening.").font(.callout).foregroundStyle(.secondary)
+                case .failed(let message):
+                    Text(message).font(.callout).foregroundStyle(.red)
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .onAppear { portText = String(model.settings.port) }
+    }
+
+    private func apply() {
+        guard let port = parsedPort else { return }
+        applying = true
+        Task {
+            await model.changePort(to: port)
+            applying = false
+        }
+    }
+}
+
+private struct AgentSettings: View {
+    let model: AppModel
+    @State private var copied = false
+
+    private var command: String {
+        let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/sniffer-mcp").path
+        let path = FileManager.default.fileExists(atPath: binary) ? binary : "/Applications/Sniffer.app/Contents/MacOS/sniffer-mcp"
+        return "claude mcp add sniffer -- \"\(path)\""
+    }
+
+    var body: some View {
+        @Bindable var settings = model.settings
+        Form {
+            Section {
+                Toggle(isOn: $settings.mcpEnabled) {
+                    Text("Let coding agents use Sniffer (MCP)")
+                    Text("An agent can read captured traffic and create rules through a local socket. Nothing listens on the network.")
+                }
+                .onChange(of: settings.mcpEnabled) { model.applyMCP() }
+                LabeledContent("Status") {
+                    if let failure = model.mcp.failure {
+                        Text(failure).foregroundStyle(.red).textSelection(.enabled)
+                    } else if model.mcp.isRunning {
+                        Label("Listening for agents", systemImage: "circle.fill")
+                            .labelStyle(StatusDotLabelStyle(color: .green))
+                    } else {
+                        Label("Off", systemImage: "circle.fill")
+                            .labelStyle(StatusDotLabelStyle(color: .secondary))
+                    }
+                }
+            }
+            Section("Privacy") {
+                Toggle(isOn: $settings.mcpRevealSecrets) {
+                    Text("Reveal secrets to the agent")
+                    Text("Off: Authorization, Cookie, Set-Cookie and token-like values are masked before the agent sees them. Turns itself off when Sniffer quits.")
+                }
+                if settings.mcpRevealSecrets {
+                    Label("Everything the agent reads is sent to its model provider, including tokens and cookies.",
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                }
+                Toggle(isOn: $settings.agentMayEnableRules) {
+                    Text("Agent may turn rules on")
+                    Text("Off: rules an agent creates or edits stay off until you enable them in Rules.")
+                }
+            }
+            .disabled(!settings.mcpEnabled)
+            Section("Connect Claude Code") {
+                if !settings.mcpEnabled {
+                    Text("Turn on agent access above first.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                Text("Run this once in Terminal:")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                HStack(alignment: .top) {
+                    Text(command)
+                        .font(.callout.monospaced())
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        Pasteboard.copy(command)
+                        copied = true
+                    } label: {
+                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Copy command")
+                    .accessibilityLabel("Copy command")
+                }
+                .opacity(settings.mcpEnabled ? 1 : 0.45)
+            }
+        }
+        .formStyle(.grouped)
+    }
+}
+
+private struct StatusDotLabelStyle: LabelStyle {
+    let color: Color
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 5) {
+            configuration.icon
+                .font(.system(size: 7))
+                .foregroundStyle(color)
+                .accessibilityHidden(true)
+            configuration.title
+        }
+    }
+}

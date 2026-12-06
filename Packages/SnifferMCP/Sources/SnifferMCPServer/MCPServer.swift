@@ -10,6 +10,10 @@ public final class MCPServer: Sendable {
     public static let supportedProtocolVersions = ["2025-06-18", "2025-03-26", "2024-11-05"]
     public static let serverName = "sniffer"
     public static let serverVersion = "0.1.0"
+    /// Longest accepted input line.
+    public static let maxLineBytes = 8 * 1024 * 1024
+    /// Stands in for an input line that exceeded `maxLineBytes` (it cannot occur in real JSON input).
+    public static let oversizedLineMarker = "\u{0}sniffer-mcp:oversized-line"
 
     private let client: any ControlCalling
     private let log: @Sendable (String) -> Void
@@ -26,18 +30,60 @@ public final class MCPServer: Sendable {
     /// without the trailing newline). Requests are handled concurrently; returns after all are answered.
     public func run<Lines: AsyncSequence & Sendable>(lines: Lines, write: @escaping @Sendable (String) -> Void) async throws
     where Lines.Element == String {
-        try await withThrowingTaskGroup(of: Void.self) { group in
+        // Discarding group: finished child tasks are released at once instead of piling up.
+        try await withThrowingDiscardingTaskGroup { group in
             for try await line in lines {
                 group.addTask { [self] in
                     if let response = await handle(line: line) { write(response) }
                 }
             }
-            try await group.waitForAll()
+        }
+    }
+
+    /// Lines read from a file descriptor (stdin), split on 0x0A only — JSON may legally contain raw
+    /// U+2028/U+2029/U+0085, which `FileHandle.bytes.lines` would treat as line breaks. A line over
+    /// `maxLineBytes` is skipped and replaced by `oversizedLineMarker`. Reads on a dedicated thread.
+    public static func lines(fromFileDescriptor fd: Int32, maxLineBytes: Int = maxLineBytes) -> AsyncThrowingStream<String, any Error> {
+        AsyncThrowingStream { continuation in
+            let thread = Thread {
+                var splitter = LineSplitter(maxLineBytes: maxLineBytes, discardOversized: true)
+                var chunk = [UInt8](repeating: 0, count: 64 * 1024)
+                while true {
+                    let count = chunk.withUnsafeMutableBytes { read(fd, $0.baseAddress, $0.count) }
+                    if count < 0 {
+                        if errno == EINTR { continue }
+                        continuation.finish(throwing: POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO))
+                        return
+                    }
+                    if count == 0 { break }
+                    chunk.withUnsafeBytes { splitter.append(UnsafeRawBufferPointer(rebasing: $0[0..<count])) }
+                    while let item = splitter.next() {
+                        switch item {
+                        case .line(let data): continuation.yield(String(decoding: data, as: UTF8.self))
+                        case .oversized: continuation.yield(oversizedLineMarker)
+                        }
+                    }
+                }
+                if let rest = splitter.finish() {
+                    if rest.count > maxLineBytes {
+                        continuation.yield(oversizedLineMarker)
+                    } else {
+                        continuation.yield(String(decoding: rest, as: UTF8.self))
+                    }
+                }
+                continuation.finish()
+            }
+            thread.name = "sniffer-mcp stdin"
+            thread.start()
         }
     }
 
     /// Handles one input line; returns the response line, or nil for notifications and blank lines.
     public func handle(line: String) async -> String? {
+        if line == Self.oversizedLineMarker {
+            log("Input line over \(Self.maxLineBytes) bytes skipped")
+            return encode(RPCResponse(id: .null, error: .invalidRequest("Message too large (limit \(Self.maxLineBytes) bytes)")))
+        }
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 

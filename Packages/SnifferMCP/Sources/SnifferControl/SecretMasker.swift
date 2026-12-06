@@ -5,9 +5,13 @@ import Foundation
 /// Pure and deterministic. A masked value keeps a hint for debugging: `•••• (masked, 182 chars)`.
 /// Covers:
 /// - headers `Authorization`, `Proxy-Authorization` (scheme kept), `Cookie`, `Set-Cookie` (names and
-///   attributes kept), `X-Api-Key`, and any header whose name contains `token`, `secret` or `key`;
-/// - query parameters and form fields with sensitive names;
-/// - JSON body fields with sensitive names, at any depth (a sensitive object/array is masked whole);
+///   attributes kept), `X-Api-Key`, and any header whose name looks secret (`token`, `secret`, `key`,
+///   `session`, `csrf`, `X-Auth`…); URL-bearing headers (`Location`, `Referer`, `Content-Location`, `Link`)
+///   are masked like URLs;
+/// - query parameters, URL fragments (`#access_token=…`) and form fields with sensitive names;
+/// - JSON body fields with sensitive names, at any depth (under a sensitive key, every string/number is masked);
+/// - bodies that do not parse as JSON (cut, NDJSON, SSE, XSSI-prefixed): `"key": "value"` pairs (also escaped
+///   and unterminated), `"key": 123` and `key=value`;
 /// - JWT-looking strings anywhere in text (`eyJ….….…`);
 /// - `user:pass@` in URLs.
 public struct SecretMasker: Sendable {
@@ -17,10 +21,20 @@ public struct SecretMasker: Sendable {
     public static let sensitiveNames: Set<String> = [
         "accesstoken", "refreshtoken", "idtoken", "token", "password", "passwd", "pwd", "secret",
         "clientsecret", "apikey", "key", "session", "sessionid", "sid", "jwt", "authorization",
-        "auth", "otp", "codeverifier", "signature", "privatekey",
+        "auth", "otp", "codeverifier", "signature", "sig", "privatekey", "credential", "credentials",
+        "secretkey", "secretaccesskey", "accesskeyid", "cookie", "bearer", "csrf", "xsrf",
     ]
     /// Normalized name suffixes that are secret (`csrfToken`, `client_secret`, `x-api-key`, `newPassword`…).
-    public static let sensitiveSuffixes = ["token", "secret", "password", "apikey", "sessionid", "privatekey"]
+    public static let sensitiveSuffixes = [
+        "token", "secret", "password", "key", "signature", "credential", "credentials", "sessionid",
+        "cookie", "bearer", "csrf", "xsrf",
+    ]
+    /// Substrings that make a header name secret.
+    static let sensitiveHeaderFragments = ["token", "secret", "key", "session", "csrf", "xsrf", "password", "signature", "credential", "cookie"]
+    /// Headers whose value is a URL (or URLs).
+    static let urlHeaders: Set<String> = ["location", "content-location", "referer", "link", "refresh"]
+    /// Content types whose non-UTF-8 bytes may be passed on as base64 when masking.
+    static let binaryTypePrefixes = ["image/", "video/", "audio/", "font/", "application/octet-stream"]
 
     public let extraSensitiveNames: Set<String>
 
@@ -39,6 +53,11 @@ public struct SecretMasker: Sendable {
         value.contains("•••• (masked, ")
     }
 
+    /// Placeholder for a body that is neither text nor a clearly binary type.
+    public static func withheldBinary(size: Int) -> String {
+        "binary body withheld (\(size) bytes)"
+    }
+
     static func normalize(_ name: String) -> String {
         name.lowercased().filter { $0 != "_" && $0 != "-" && $0 != "." }
     }
@@ -46,6 +65,7 @@ public struct SecretMasker: Sendable {
     /// Whether a query/form/JSON field name is secret.
     public func isSensitiveFieldName(_ name: String) -> Bool {
         let normalized = Self.normalize(name)
+        guard !normalized.isEmpty else { return false }
         if Self.sensitiveNames.contains(normalized) || extraSensitiveNames.contains(normalized) { return true }
         return Self.sensitiveSuffixes.contains { normalized.hasSuffix($0) }
     }
@@ -55,8 +75,17 @@ public struct SecretMasker: Sendable {
         let lower = name.lowercased()
         let always: Set<String> = ["authorization", "proxy-authorization", "cookie", "set-cookie", "x-api-key"]
         if always.contains(lower) { return true }
-        return lower.contains("token") || lower.contains("secret") || lower.contains("key")
-            || extraSensitiveNames.contains(Self.normalize(name))
+        if Self.sensitiveHeaderFragments.contains(where: { lower.contains($0) }) { return true }
+        if isSensitiveFieldName(name) { return true }
+        // X-Auth, X-CSRF, X-Sig…
+        if lower.hasPrefix("x-") { return isSensitiveFieldName(String(lower.dropFirst(2))) }
+        return false
+    }
+
+    /// Whether non-UTF-8 bytes of this type may be shown as base64.
+    public static func isClearlyBinary(contentType: String?) -> Bool {
+        guard let type = contentType?.lowercased().trimmingCharacters(in: .whitespaces) else { return false }
+        return binaryTypePrefixes.contains { type.hasPrefix($0) }
     }
 
     // MARK: - Headers
@@ -66,7 +95,8 @@ public struct SecretMasker: Sendable {
     }
 
     public func maskHeaderValue(name: String, value: String) -> String {
-        switch name.lowercased() {
+        let lower = name.lowercased()
+        switch lower {
         case "authorization", "proxy-authorization":
             // Keep the scheme: «Bearer •••• (masked, 180 chars)».
             if let space = value.firstIndex(of: " ") {
@@ -86,8 +116,14 @@ public struct SecretMasker: Sendable {
             var parts = value.split(separator: ";", omittingEmptySubsequences: false).map(String.init)
             if !parts.isEmpty { parts[0] = maskCookiePair(parts[0]) }
             return parts.joined(separator: ";")
+        case "link":
+            // <https://…?token=x>; rel="next"
+            return Self.replace(Self.angleURLRegex, in: value) { groups in
+                "<" + maskURL(groups[1] ?? "") + ">"
+            }
         default:
             if isSensitiveHeaderName(name) { return Self.mask(value) }
+            if Self.urlHeaders.contains(lower) { return maskURL(value) }
             return maskJWTs(in: value)
         }
     }
@@ -103,7 +139,8 @@ public struct SecretMasker: Sendable {
 
     // MARK: - URLs
 
-    /// Masks `user:pass@`, sensitive query parameters and JWTs. The result is for reading, not for requesting.
+    /// Masks `user:pass@`, sensitive query and fragment parameters and JWTs. The result is for reading,
+    /// not for requesting.
     public func maskURL(_ url: String) -> String {
         var result = url
         // userinfo: scheme://user:pass@host
@@ -113,6 +150,14 @@ public struct SecretMasker: Sendable {
             if let at = result[authorityStart..<authorityEnd].lastIndex(of: "@") {
                 let userInfo = String(result[authorityStart..<at])
                 result.replaceSubrange(authorityStart..<at, with: Self.mask(userInfo))
+            }
+        }
+        // fragment first (it is after the query), e.g. OAuth implicit flow `#access_token=…`
+        if let hash = result.firstIndex(of: "#") {
+            let fragmentStart = result.index(after: hash)
+            let fragment = String(result[fragmentStart...])
+            if fragment.contains("=") {
+                result.replaceSubrange(fragmentStart..., with: maskFormEncoded(fragment))
             }
         }
         // query: between ? and #
@@ -125,38 +170,59 @@ public struct SecretMasker: Sendable {
         return maskJWTs(in: result)
     }
 
-    /// Masks sensitive fields of `a=1&token=x` (query strings and `application/x-www-form-urlencoded` bodies).
+    /// Masks sensitive fields of `a=1&token=x` (query strings, fragments, form-encoded bodies).
     public func maskFormEncoded(_ string: String) -> String {
         string.split(separator: "&", omittingEmptySubsequences: false).map { pair -> String in
             guard let equals = pair.firstIndex(of: "=") else { return String(pair) }
             let rawName = String(pair[..<equals])
             let name = rawName.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? rawName
-            guard isSensitiveFieldName(name) else { return String(pair) }
-            return rawName + "=" + Self.mask(String(pair[pair.index(after: equals)...]))
+            let value = String(pair[pair.index(after: equals)...])
+            guard isSensitiveFieldName(name), !Self.isMasked(value) else { return String(pair) }
+            return rawName + "=" + Self.mask(value)
         }.joined(separator: "&")
     }
 
     // MARK: - Bodies and free text
 
-    /// Masks a text body: JSON fields if it parses as JSON, form fields if it is form-encoded, JWTs always.
+    /// Masks a text body: structurally if it parses as JSON (also after an XSSI prefix such as `)]}'`),
+    /// field-wise if it is form-encoded, otherwise with the loose patterns (`"key": "…"`, `key=value`, JWTs).
     public func maskBody(_ text: String, contentType: String?) -> String {
         let type = contentType?.lowercased() ?? ""
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        if type.contains("json") || trimmed.hasPrefix("{") || trimmed.hasPrefix("[") {
-            if let masked = maskJSON(text) { return masked }
-        }
+        if let masked = maskJSONDocument(text, looksLikeJSON: type.contains("json")) { return masked }
         if type.contains("x-www-form-urlencoded") {
             return maskJWTs(in: maskFormEncoded(text))
         }
-        return maskJWTs(in: text)
+        return maskLoose(text)
     }
 
-    /// Masks a body payload (text only; base64 bodies are binary and pass as is).
+    /// Masks a body payload. Text is masked in place (prefer masking before cutting:
+    /// `BodyPayload(body:contentType:maxBytes:masker:)`). Base64 passes only for clearly binary types;
+    /// anything else is withheld.
     public func maskBody(_ body: BodyPayload) -> BodyPayload {
-        guard body.encoding == .text else { return body }
-        var copy = body
-        copy.data = maskBody(body.data, contentType: body.contentType)
-        return copy
+        switch body.encoding {
+        case .text:
+            var copy = body
+            copy.data = maskBody(body.data, contentType: body.contentType)
+            return copy
+        case .base64:
+            if Self.isClearlyBinary(contentType: body.contentType) { return body }
+            return BodyPayload(contentType: body.contentType, size: body.size, encoding: .text,
+                               data: Self.withheldBinary(size: body.size), truncated: false)
+        }
+    }
+
+    private static let xssiPrefixes = [")]}'", "while(1);", "for(;;);"]
+
+    private func maskJSONDocument(_ text: String, looksLikeJSON: Bool) -> String? {
+        let trimmed = text.drop { $0.isWhitespace }
+        if let prefix = Self.xssiPrefixes.first(where: { trimmed.hasPrefix($0) }) {
+            let afterPrefix = trimmed.dropFirst(prefix.count)
+            guard let bodyStart = afterPrefix.firstIndex(where: { $0 == "{" || $0 == "[" }) else { return nil }
+            guard let masked = maskJSON(String(afterPrefix[bodyStart...])) else { return nil }
+            return String(text[..<bodyStart]) + masked
+        }
+        guard looksLikeJSON || trimmed.hasPrefix("{") || trimmed.hasPrefix("[") else { return nil }
+        return maskJSON(text)
     }
 
     /// Masks JSON text; nil if it is not JSON. Keys come out sorted.
@@ -179,7 +245,7 @@ public struct SecretMasker: Sendable {
             }
             return .object(result)
         case .array(let array): return .array(array.map(maskJSON))
-        case .string(let string): return .string(maskJWTs(in: string))
+        case .string(let string): return .string(maskLoose(string))
         default: return value
         }
     }
@@ -204,7 +270,8 @@ public struct SecretMasker: Sendable {
             return result
         }
         if let array = object as? [Any] { return array.map(maskJSONObject) }
-        if let string = object as? String { return maskJWTs(in: string) }
+        // Strings may embed JSON, URLs with tokens or JWTs.
+        if let string = object as? String { return maskLoose(string) }
         return object
     }
 
@@ -220,17 +287,99 @@ public struct SecretMasker: Sendable {
         return object
     }
 
-    private static var jwtRegex: Regex<Substring> { #/eyJ[A-Za-z0-9_\-]{2,}\.[A-Za-z0-9_\-]{2,}\.[A-Za-z0-9_\-]*/# }
+    /// Pattern-based masking for text that is not (complete) JSON: `"key": "value"` (plain, escaped,
+    /// or unterminated at the end), `"key": 123`, `key=value`, and JWTs.
+    public func maskLoose(_ text: String) -> String {
+        var result = text
+        if result.contains(":") {
+            result = maskValueGroup(Self.jsonStringPairRegex, in: result)
+            if result.contains("\\\"") { result = maskValueGroup(Self.escapedJSONStringPairRegex, in: result) }
+            result = maskValueGroup(Self.jsonNumberPairRegex, in: result)
+        }
+        if result.contains("=") { result = maskValueGroup(Self.assignmentRegex, in: result) }
+        return maskJWTs(in: result)
+    }
 
     /// Replaces every JWT-looking substring.
     public func maskJWTs(in text: String) -> String {
         guard text.contains("eyJ") else { return text }
-        return text.replacing(Self.jwtRegex) { match in Self.mask(String(match.output)) }
+        return Self.replace(Self.jwtRegex, in: text) { groups in Self.mask(groups[0] ?? "") }
     }
 
     /// Masks free text such as `console.log` output and error messages.
     public func maskText(_ text: String) -> String {
-        maskJWTs(in: text)
+        maskLoose(text)
+    }
+
+    /// Masks JavaScript rule source: the loose patterns, plus string literals longer than 20 characters
+    /// on lines that mention auth/token/key/secret/password/cookie.
+    public func maskScriptSource(_ source: String) -> String {
+        maskLoose(source).components(separatedBy: "\n").map { line in
+            let lower = line.lowercased()
+            guard Self.scriptSecretHints.contains(where: { lower.contains($0) }) else { return line }
+            return Self.replace(Self.longStringLiteralRegex, in: line) { groups in
+                let quote = groups[1] ?? "\""
+                let content = groups[2] ?? ""
+                if Self.isMasked(content) { return quote + content + quote }
+                return quote + Self.mask(content) + quote
+            }
+        }.joined(separator: "\n")
+    }
+
+    private static let scriptSecretHints = ["auth", "token", "key", "secret", "password", "cookie"]
+
+    // MARK: - Regex plumbing
+
+    // NSRegularExpression is Sendable (immutable, thread-safe).
+    private static let jwtRegex = regex(#"eyJ[A-Za-z0-9_\-]{2,}\.[A-Za-z0-9_\-]{2,}\.[A-Za-z0-9_\-]*"#)
+    /// "name" : "value" — the value may be unterminated at the end of the text.
+    private static let jsonStringPairRegex = regex(#""([^"\\\r\n]{1,128})"\s*:\s*"((?:[^"\\]|\\.)*)(?:"|\z)"#)
+    /// \"name\" : \"value\" — JSON embedded in a JSON string.
+    private static let escapedJSONStringPairRegex = regex(#"\\"([^"\\\r\n]{1,128})\\"\s*:\s*\\"((?:[^"\\]|\\[^"])*)(?:\\"|\z)"#)
+    /// "name" : 123
+    private static let jsonNumberPairRegex = regex(#""([^"\\\r\n]{1,128})"\s*:\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"#)
+    /// name=value
+    private static let assignmentRegex = regex(#"(?<![A-Za-z0-9_.\-])([A-Za-z0-9_.\-]{1,128})=([^&\s;,"'<>]+)"#)
+    /// <url>
+    private static let angleURLRegex = regex(#"<([^>]*)>"#)
+    /// A JS string literal with more than 20 characters of content.
+    private static let longStringLiteralRegex = regex(#"(["'`])((?:(?!\1)[^\\\n]|\\.){21,})\1"#)
+
+    private static func regex(_ pattern: String) -> NSRegularExpression {
+        // Patterns are constants; a failure here is a programming error caught by the tests.
+        try! NSRegularExpression(pattern: pattern)
+    }
+
+    /// Masks group 2 (the value) wherever group 1 (the name) is a sensitive field name.
+    private func maskValueGroup(_ regex: NSRegularExpression, in text: String) -> String {
+        Self.replace(regex, in: text) { groups in
+            let whole = groups[0] ?? ""
+            guard let name = groups[1], let value = groups[2], isSensitiveFieldName(name),
+                  !value.isEmpty, !Self.isMasked(value) else { return whole }
+            // Replace only the value inside the match.
+            guard let range = whole.range(of: value, options: .backwards) else { return whole }
+            return whole.replacingCharacters(in: range, with: Self.mask(value))
+        }
+    }
+
+    /// Replaces each match with `transform(groups)`, where `groups[0]` is the whole match.
+    private static func replace(_ regex: NSRegularExpression, in text: String, _ transform: ([String?]) -> String) -> String {
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        var result = ""
+        var cursor = 0
+        for match in matches {
+            result += ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+            let groups: [String?] = (0..<match.numberOfRanges).map { index in
+                let range = match.range(at: index)
+                return range.location == NSNotFound ? nil : ns.substring(with: range)
+            }
+            result += transform(groups)
+            cursor = match.range.location + match.range.length
+        }
+        result += ns.substring(from: cursor)
+        return result
     }
 
     // MARK: - DTOs
@@ -261,15 +410,69 @@ public struct SecretMasker: Sendable {
         return copy
     }
 
-    /// Rules carry what the owner or agent typed; Map Local headers/body may hold real tokens.
+    /// Rules carry what the owner or agent typed; Map Local headers/body and script source may hold real tokens.
     public func mask(_ rule: RuleDTO) -> RuleDTO {
         var copy = rule
         if var mapLocal = rule.mapLocal {
+            let contentType = mapLocal.headers.first { $0.name.lowercased() == "content-type" }?.value
             mapLocal.headers = maskHeaders(mapLocal.headers)
-            mapLocal.body = maskBody(mapLocal.body, contentType: mapLocal.headers.first { $0.name.lowercased() == "content-type" }?.value)
+            mapLocal.body = maskBody(mapLocal.body, contentType: contentType)
             copy.mapLocal = mapLocal
         }
-        copy.pattern = maskJWTs(in: rule.pattern)
+        if let script = rule.script {
+            copy.script = ScriptPayload(source: maskScriptSource(script.source))
+        }
+        copy.pattern = maskURL(rule.pattern)
         return copy
+    }
+}
+
+extension BodyPayload {
+    /// Bodies up to this size are masked whole (so JSON still parses) before being cut.
+    public static let maskWholeBodyLimit = 8 * 1024 * 1024
+
+    /// Builds a payload for the agent. With a `masker`, the body is masked first and cut afterwards,
+    /// so a cut never hides a secret from the JSON-aware masking; non-text bytes pass as base64 only for
+    /// clearly binary types (image/*, video/*, audio/*, font/*, application/octet-stream) and are
+    /// withheld otherwise. Without a masker it behaves like `init(body:contentType:maxBytes:)`.
+    public init(body: Data, contentType: String?, maxBytes: Int, masker: SecretMasker?) {
+        guard let masker else {
+            self.init(body: body, contentType: contentType, maxBytes: maxBytes)
+            return
+        }
+        let limit = max(0, maxBytes)
+        let wholeBody = body.count <= Self.maskWholeBodyLimit
+        // Huge bodies would not parse as JSON once cut anyway: mask a prefix with the loose patterns.
+        let source = wholeBody ? body : body.prefix(limit)
+        let text: String? = wholeBody ? String(validating: source, as: UTF8.self) : Self.decodeUTF8Prefix(source)
+        if let text {
+            let masked = masker.maskBody(text, contentType: contentType)
+            let (cut, wasCut) = Self.utf8Prefix(masked, maxBytes: limit)
+            self.init(contentType: contentType, size: body.count, encoding: .text, data: cut, truncated: wasCut || !wholeBody)
+        } else if SecretMasker.isClearlyBinary(contentType: contentType) {
+            let slice = body.prefix(limit)
+            self.init(contentType: contentType, size: body.count, encoding: .base64,
+                      data: slice.base64EncodedString(), truncated: slice.count < body.count)
+        } else {
+            self.init(contentType: contentType, size: body.count, encoding: .text,
+                      data: SecretMasker.withheldBinary(size: body.count), truncated: false)
+        }
+    }
+
+    /// Valid UTF-8 for `data`, allowing the last character to be cut (drops up to 3 trailing bytes).
+    static func decodeUTF8Prefix(_ data: Data) -> String? {
+        var slice = data[...]
+        for _ in 0...3 {
+            if let text = String(validating: slice, as: UTF8.self) { return text }
+            guard !slice.isEmpty else { return nil }
+            slice = slice.dropLast()
+        }
+        return nil
+    }
+
+    /// The longest prefix of `text` that fits in `maxBytes` of UTF-8 without splitting a character.
+    static func utf8Prefix(_ text: String, maxBytes: Int) -> (String, Bool) {
+        guard text.utf8.count > maxBytes else { return (text, false) }
+        return (decodeUTF8Prefix(Data(text.utf8.prefix(maxBytes))) ?? "", true)
     }
 }

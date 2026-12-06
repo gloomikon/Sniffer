@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 /// Listens on the control Unix socket and serves newline-delimited JSON-RPC 2.0 to `sniffer-mcp`.
 ///
@@ -82,7 +83,11 @@ public final class ControlServer: @unchecked Sendable {
                 let previousMask = umask(0o077)
                 defer { umask(previousMask) }
                 try UnixSocket.bind(fd, path: socketPath)
-                chmod(socketPath, 0o600)
+                guard chmod(socketPath, 0o600) == 0 else {
+                    let code = errno
+                    unlink(socketPath)
+                    throw UnixSocket.SystemError(operation: "chmod 0600", code: code)
+                }
                 guard listen(fd, 16) == 0 else { throw UnixSocket.SystemError(operation: "listen", code: errno) }
                 guard fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK) == 0 else {
                     throw UnixSocket.SystemError(operation: "fcntl", code: errno)
@@ -141,7 +146,7 @@ public final class ControlServer: @unchecked Sendable {
                 unlink(socketPath)
             }
         }
-        for connection in open { connection.shutdown() }
+        for connection in open { connection.forceClose() }
     }
 
     // MARK: - Filesystem checks
@@ -183,7 +188,10 @@ public final class ControlServer: @unchecked Sendable {
         do {
             try UnixSocket.connect(probe, path: path)
             throw StartError.alreadyRunning
-        } catch is UnixSocket.SystemError {
+        } catch let error as UnixSocket.SystemError {
+            // Only «nobody is listening» proves the socket is stale; anything else (EACCES, EAGAIN when the
+            // backlog is full…) may mean a live server, so leave the file alone.
+            guard error.code == ECONNREFUSED else { throw StartError.system("cannot probe existing socket: \(error)") }
             guard unlink(path) == 0 else { throw StartError.system("cannot remove stale socket: errno \(errno)") }
         }
     }
@@ -199,9 +207,20 @@ public final class ControlServer: @unchecked Sendable {
                 return
             }
             if pollFDs[1].revents != 0 { return }
+            if pollFDs[0].revents & Int16(POLLERR | POLLHUP | POLLNVAL) != 0 { return }
             guard pollFDs[0].revents & Int16(POLLIN) != 0 else { continue }
             let client = accept(listenFD, nil, nil)
-            guard client >= 0 else { continue }
+            guard client >= 0 else {
+                switch errno {
+                case EMFILE, ENFILE, ENOBUFS, ENOMEM:
+                    // Out of descriptors/memory: the pending connection stays queued and poll would fire
+                    // again at once. Back off instead of spinning.
+                    usleep(100_000)
+                default:
+                    break
+                }
+                continue
+            }
             UnixSocket.configure(client)
             // The listening socket is non-blocking; accepted sockets must block.
             _ = fcntl(client, F_SETFL, fcntl(client, F_GETFL) & ~O_NONBLOCK)
@@ -231,9 +250,17 @@ public final class ControlServer: @unchecked Sendable {
 
     fileprivate func dispatch(_ request: RPCRequest, on connection: Connection) {
         let handler = handler
-        connection.inFlight.enter()
+        guard connection.beginRequest() else {
+            if !request.isNotification {
+                connection.send(RPCResponse(id: request.id ?? .null, error: RPCError(
+                    code: RPCError.tooManyRequestsCode,
+                    message: "Too many requests in flight on this connection (limit \(Connection.maxInFlight))."
+                )))
+            }
+            return
+        }
         Task.detached {
-            defer { connection.inFlight.leave() }
+            defer { connection.endRequest() }
             let params = request.params ?? .null
             let response: RPCResponse
             let id = request.id ?? .null
@@ -255,14 +282,20 @@ public final class ControlServer: @unchecked Sendable {
     // MARK: - Connection
 
     fileprivate final class Connection: @unchecked Sendable {
+        static let maxInFlight = 8
+
         private let fd: Int32
         private weak var server: ControlServer?
         private let maxMessageBytes: Int
         /// Serializes writes and the final close, so a write never reaches a closed (or reused) fd.
+        /// `closed`, `forced` and `readerDone` are only touched on this queue.
         private let writeQueue = DispatchQueue(label: "Sniffer control connection writes")
-        private var closed = false  // writeQueue only
+        private var closed = false
+        private var forced = false
+        private var readerDone = false
         /// Requests still being handled; on a clean EOF their responses are written before closing.
-        let inFlight = DispatchGroup()
+        private let inFlight = DispatchGroup()
+        private let inFlightCount = Mutex(0)
 
         init(fd: Int32, server: ControlServer) {
             self.fd = fd
@@ -276,11 +309,32 @@ public final class ControlServer: @unchecked Sendable {
             thread.start()
         }
 
-        /// Wakes the read loop; the fd is closed by the read loop's exit path.
-        func shutdown() {
+        func beginRequest() -> Bool {
+            let admitted = inFlightCount.withLock { count in
+                guard count < Self.maxInFlight else { return false }
+                count += 1
+                return true
+            }
+            if admitted { inFlight.enter() }
+            return admitted
+        }
+
+        func endRequest() {
+            inFlightCount.withLock { $0 -= 1 }
+            inFlight.leave()
+        }
+
+        /// Closes now, without waiting for in-flight requests (their answers are dropped).
+        /// The fd itself is closed only once the reader thread no longer uses it.
+        func forceClose() {
             writeQueue.sync {
                 guard !closed else { return }
-                _ = Darwin.shutdown(fd, SHUT_RDWR)
+                forced = true
+                if readerDone {
+                    finishLocked()
+                } else {
+                    _ = Darwin.shutdown(fd, SHUT_RDWR)  // wakes the reader, which then finishes
+                }
             }
         }
 
@@ -305,8 +359,17 @@ public final class ControlServer: @unchecked Sendable {
             }
         }
 
+        /// writeQueue only.
+        private func finishLocked() {
+            guard !closed else { return }
+            closed = true
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+            close(fd)
+            server?.connectionClosed(self)
+        }
+
         private func readLoop() {
-            var buffer = UnixSocket.LineBuffer(maxLineBytes: maxMessageBytes)
+            var buffer = LineSplitter(maxLineBytes: maxMessageBytes)
             var chunk = [UInt8](repeating: 0, count: 64 * 1024)
             var cleanEOF = false
             reading: while true {
@@ -317,11 +380,9 @@ public final class ControlServer: @unchecked Sendable {
                     break
                 }
                 chunk.withUnsafeBytes { buffer.append(UnsafeRawBufferPointer(rebasing: $0[0..<count])) }
-                while true {
-                    switch buffer.next() {
-                    case .needMore:
-                        continue reading
-                    case .tooLarge:
+                while let item = buffer.next() {
+                    switch item {
+                    case .oversized:
                         send(RPCResponse(id: .null, error: .invalidRequest("Message too large (limit \(maxMessageBytes) bytes)")))
                         break reading
                     case .line(let line):
@@ -339,17 +400,16 @@ public final class ControlServer: @unchecked Sendable {
                     }
                 }
             }
-            let finish: @Sendable () -> Void = { [self] in
-                closed = true
-                _ = Darwin.shutdown(fd, SHUT_RDWR)
-                close(fd)
+            // The connection stays in `server.connections` until finished, so stop() can still close it.
+            let waitForInFlight: Bool = writeQueue.sync {
+                readerDone = true
+                return cleanEOF && !forced
             }
-            if cleanEOF {
-                inFlight.notify(queue: writeQueue, execute: finish)
+            if waitForInFlight {
+                inFlight.notify(queue: writeQueue) { [self] in finishLocked() }
             } else {
-                writeQueue.async(execute: finish)
+                writeQueue.async { [self] in finishLocked() }
             }
-            server?.connectionClosed(self)
         }
     }
 }

@@ -174,17 +174,22 @@ public final class RuleStore: Sendable {
 
     /// Saves name, enabled and order. `folder.rules` is ignored.
     public func updateFolder(_ folder: RuleFolder) throws {
-        try ioLock.withLock { _ in
-            guard let dir = state.withLock({ $0.folderDirs[folder.id] }) else { throw RuleStoreError.folderNotFound(folder.id) }
-            try Self.writeFolderMeta(folder, to: dir)
-            reloadLocked()
-        }
+        try ioLock.withLock { _ in try updateFolderLocked(folder) }
     }
 
     public func setFolderEnabled(id: String, _ enabled: Bool) throws {
-        guard var folder = snapshot.folder(id: id) else { throw RuleStoreError.folderNotFound(id) }
-        folder.enabled = enabled
-        try updateFolder(folder)
+        try ioLock.withLock { _ in
+            guard var folder = state.withLock({ $0.folder(id: id) }) else { throw RuleStoreError.folderNotFound(id) }
+            folder.enabled = enabled
+            try updateFolderLocked(folder)
+        }
+    }
+
+    /// Caller holds `ioLock`.
+    private func updateFolderLocked(_ folder: RuleFolder) throws {
+        guard let dir = state.withLock({ $0.folderDirs[folder.id] }) else { throw RuleStoreError.folderNotFound(folder.id) }
+        try Self.writeFolderMeta(folder, to: dir)
+        reloadLocked()
     }
 
     /// Deletes the folder directory with all its rules and files.
@@ -227,8 +232,8 @@ public final class RuleStore: Sendable {
             }
             if rule.kind == .mapLocal {
                 if rule.mapLocal == nil { rule.mapLocal = MapLocalConfig() }
-                if content != nil, rule.mapLocal?.bodyFile == nil {
-                    let ext = Self.bodyExtension(for: rule.mapLocal?.headers ?? [])
+                if let content, rule.mapLocal?.bodyFile == nil {
+                    let ext = Self.bodyExtension(for: rule.mapLocal?.headers ?? [], content: content)
                     rule.mapLocal?.bodyFile = Self.uniqueName(base: fileSlug, suffix: ".body\(ext)", in: dir)
                 }
             }
@@ -244,34 +249,40 @@ public final class RuleStore: Sendable {
     /// - Parameter content: new body / script bytes; `nil` leaves the file as is.
     @discardableResult
     public func updateRule(_ rule: Rule, content: Data? = nil) throws -> Rule {
-        try ioLock.withLock { _ in
-            let snap = state.withLock { $0 }
-            guard let file = snap.ruleFiles[rule.id], let folderID = snap.ruleFolderIDs[rule.id],
-                  let dir = snap.folderDirs[folderID] else { throw RuleStoreError.ruleNotFound(rule.id) }
-            var rule = rule
-            let fileSlug = String(file.lastPathComponent.dropLast(Self.ruleSuffix.count))
-            if rule.kind == .script, rule.script?.file.isEmpty ?? true {
-                rule.script = ScriptConfig(file: Self.uniqueName(base: fileSlug, suffix: ".js", in: dir))
-            }
-            if rule.kind == .mapLocal {
-                if rule.mapLocal == nil { rule.mapLocal = MapLocalConfig() }
-                if content != nil, rule.mapLocal?.bodyFile == nil {
-                    let ext = Self.bodyExtension(for: rule.mapLocal?.headers ?? [])
-                    rule.mapLocal?.bodyFile = Self.uniqueName(base: fileSlug, suffix: ".body\(ext)", in: dir)
-                }
-            }
-            try Self.validate(rule)
-            try writeContent(content, for: rule, in: dir)
-            try Self.writeRule(rule, to: file)
-            reloadLocked()
-            return state.withLock { $0.rule(id: rule.id) } ?? rule
-        }
+        try ioLock.withLock { _ in try updateRuleLocked(rule, content: content) }
     }
 
     public func setRuleEnabled(id: String, _ enabled: Bool) throws {
-        guard var rule = snapshot.rule(id: id) else { throw RuleStoreError.ruleNotFound(id) }
-        rule.enabled = enabled
-        try updateRule(rule)
+        try ioLock.withLock { _ in
+            guard var rule = state.withLock({ $0.rule(id: id) }) else { throw RuleStoreError.ruleNotFound(id) }
+            rule.enabled = enabled
+            try updateRuleLocked(rule, content: nil)
+        }
+    }
+
+    /// Caller holds `ioLock`.
+    @discardableResult
+    private func updateRuleLocked(_ rule: Rule, content: Data?) throws -> Rule {
+        let snap = state.withLock { $0 }
+        guard let file = snap.ruleFiles[rule.id], let folderID = snap.ruleFolderIDs[rule.id],
+              let dir = snap.folderDirs[folderID] else { throw RuleStoreError.ruleNotFound(rule.id) }
+        var rule = rule
+        let fileSlug = String(file.lastPathComponent.dropLast(Self.ruleSuffix.count))
+        if rule.kind == .script, rule.script?.file.isEmpty ?? true {
+            rule.script = ScriptConfig(file: Self.uniqueName(base: fileSlug, suffix: ".js", in: dir))
+        }
+        if rule.kind == .mapLocal {
+            if rule.mapLocal == nil { rule.mapLocal = MapLocalConfig() }
+            if let content, rule.mapLocal?.bodyFile == nil {
+                let ext = Self.bodyExtension(for: rule.mapLocal?.headers ?? [], content: content)
+                rule.mapLocal?.bodyFile = Self.uniqueName(base: fileSlug, suffix: ".body\(ext)", in: dir)
+            }
+        }
+        try Self.validate(rule)
+        try writeContent(content, for: rule, in: dir)
+        try Self.writeRule(rule, to: file)
+        reloadLocked()
+        return state.withLock { $0.rule(id: rule.id) } ?? rule
     }
 
     /// Deletes the rule file and its content file unless another rule in the folder uses it.
@@ -298,8 +309,10 @@ public final class RuleStore: Sendable {
 
     /// Replaces a rule's body (map local) or source (script). Creates the file name if needed.
     public func setContent(_ data: Data, ofRule id: String) throws {
-        guard let rule = snapshot.rule(id: id) else { throw RuleStoreError.ruleNotFound(id) }
-        try updateRule(rule, content: data)
+        try ioLock.withLock { _ in
+            guard let rule = state.withLock({ $0.rule(id: id) }) else { throw RuleStoreError.ruleNotFound(id) }
+            try updateRuleLocked(rule, content: data)
+        }
     }
 
     // MARK: Watching
@@ -354,15 +367,50 @@ public final class RuleStore: Sendable {
         switch rule.kind {
         case .mapLocal:
             guard let config = rule.mapLocal else { throw RuleStoreError.invalidRule("mapLocal settings missing") }
-            guard (100...999).contains(config.status) else { throw RuleStoreError.invalidRule("status \(config.status) out of range") }
-            if let body = config.bodyFile, !isSafeRelativePath(body) {
-                throw RuleStoreError.invalidRule("bodyFile must be a relative path inside the folder: \(body)")
+            guard HTTPHeaderCheck.allowedStatus.contains(config.status) else {
+                throw RuleStoreError.invalidRule("status \(config.status) out of range (200-599)")
+            }
+            for header in config.headers {
+                guard HTTPHeaderCheck.isValidName(header.name) else {
+                    throw RuleStoreError.invalidRule("header name is not a valid HTTP token: \(header.name.debugDescription)")
+                }
+                guard HTTPHeaderCheck.isValidValue(header.value) else {
+                    throw RuleStoreError.invalidRule("header \(header.name) contains CR, LF or NUL")
+                }
+            }
+            if let body = config.bodyFile {
+                try checkContentFile(body, field: "bodyFile", allowed: bodyFileExtensions)
             }
         case .script:
             guard let file = rule.script?.file, !file.isEmpty else { throw RuleStoreError.invalidRule("script file missing") }
-            guard isSafeRelativePath(file) else {
-                throw RuleStoreError.invalidRule("script file must be a relative path inside the folder: \(file)")
-            }
+            try checkContentFile(file, field: "script file", allowed: ["js"])
+        }
+    }
+
+    /// Extensions a Map Local body file may have: text and media only.
+    static let bodyFileExtensions: Set<String> = [
+        "json", "js", "txt", "html", "htm", "xml", "csv", "plist", "yaml", "yml",
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "pdf", "mp4", "mp3", "bin",
+    ]
+
+    /// A content file must be a plain relative path inside the folder, with no hidden component,
+    /// not a rule or folder file, and with an allowed extension.
+    private static func checkContentFile(_ path: String, field: String, allowed: Set<String>) throws {
+        guard isSafeRelativePath(path) else {
+            throw RuleStoreError.invalidRule("\(field) must be a relative path inside the folder: \(path)")
+        }
+        let components = path.split(separator: "/")
+        guard !components.contains(where: { $0.hasPrefix(".") }) else {
+            throw RuleStoreError.invalidRule("\(field) must not contain hidden names (starting with \".\"): \(path)")
+        }
+        let lower = path.lowercased()
+        guard !lower.hasSuffix(ruleSuffix), components.last.map({ $0.lowercased() }) != folderMetaFile else {
+            throw RuleStoreError.invalidRule("\(field) must not point to a rule or folder file: \(path)")
+        }
+        let ext = (lower as NSString).pathExtension
+        guard allowed.contains(ext) else {
+            let list = allowed.sorted().map { "." + $0 }.joined(separator: " ")
+            throw RuleStoreError.invalidRule("\(field) must end in one of \(list): \(path)")
         }
     }
 
@@ -575,15 +623,26 @@ public final class RuleStore: Sendable {
         return candidate
     }
 
-    static func bodyExtension(for headers: [RuleHeader]) -> String {
+    /// Extension for a new body file, from the content type; unknown types get `.txt` for UTF-8
+    /// text and `.bin` otherwise. Always one of `bodyFileExtensions`.
+    static func bodyExtension(for headers: [RuleHeader], content: Data) -> String {
         let type = headers.first { $0.name.lowercased() == "content-type" }?.value.lowercased() ?? ""
         if type.contains("json") { return ".json" }
+        if type.contains("svg") { return ".svg" }
         if type.contains("html") { return ".html" }
         if type.contains("xml") { return ".xml" }
-        if type.hasPrefix("text/") { return ".txt" }
+        if type.contains("javascript") { return ".js" }
+        if type.contains("csv") { return ".csv" }
+        if type.contains("yaml") { return ".yaml" }
         if type.contains("png") { return ".png" }
         if type.contains("jpeg") { return ".jpg" }
-        return ""
+        if type.contains("gif") { return ".gif" }
+        if type.contains("webp") { return ".webp" }
+        if type.contains("pdf") { return ".pdf" }
+        if type.contains("mp4") { return ".mp4" }
+        if type.contains("mpeg") { return ".mp3" }
+        if type.hasPrefix("text/") { return ".txt" }
+        return String(data: content, encoding: .utf8) != nil ? ".txt" : ".bin"
     }
 
     static let scriptTemplate = """

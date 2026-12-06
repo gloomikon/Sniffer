@@ -3,7 +3,7 @@ import Foundation
 /// Names and paths shared by the app and the privileged helper.
 nonisolated enum HelperConstants {
     /// Bump when the XPC protocol or helper behaviour changes; the app reinstalls a helper that reports another version.
-    static let version = "1"
+    static let version = "2"
     static let label = "com.gloomikon.sniffer.helper"
     static let machServiceName = "com.gloomikon.sniffer.helper"
 
@@ -30,7 +30,8 @@ nonisolated enum HelperConstants {
     func enableProxy(port: Int, reply: @escaping @Sendable (String?) -> Void)
     /// Restores the saved settings. No-op when nothing is saved.
     func disableProxy(reply: @escaping @Sendable (String?) -> Void)
-    func status(reply: @escaping @Sendable (Bool, Int) -> Void)
+    /// (proxy enabled by the helper, its port or 0, an enabled service uses a PAC file / auto-discovery).
+    func status(reply: @escaping @Sendable (Bool, Int, Bool) -> Void)
     /// Restores settings, removes the helper's files and unloads it.
     func uninstall(reply: @escaping @Sendable (String?) -> Void)
 }

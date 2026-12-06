@@ -17,6 +17,8 @@ enum HelperClientError: Error, LocalizedError, Equatable {
 struct HelperStatus: Equatable, Sendable {
     var proxyEnabled: Bool
     var port: Int?
+    /// An enabled network service uses a PAC file or auto-discovery; macOS may route around Sniffer.
+    var pacEnabled: Bool = false
 }
 
 /// Async client for the root helper over NSXPC (`.privileged` Mach service).
@@ -30,6 +32,8 @@ final class HelperClient {
     var onConnectionDrop: (() -> Void)?
 
     private var connection: NSXPCConnection?
+    /// A helper that never answers (hung, or a Mach lookup that never fails) must not hang the UI.
+    nonisolated static let callTimeout: TimeInterval = 10
 
     init() {}
 
@@ -63,8 +67,8 @@ final class HelperClient {
 
     func status() async throws -> HelperStatus {
         try await call { proxy, done in
-            proxy.status { enabled, port in
-                done(.success(HelperStatus(proxyEnabled: enabled, port: enabled ? port : nil)))
+            proxy.status { enabled, port, pac in
+                done(.success(HelperStatus(proxyEnabled: enabled, port: enabled ? port : nil, pacEnabled: pac)))
             }
         }
     }
@@ -112,6 +116,9 @@ final class HelperClient {
         let connection = currentConnection()
         return try await withCheckedThrowingContinuation { continuation in
             let once = ResumeOnce(continuation)
+            DispatchQueue.global().asyncAfter(deadline: .now() + Self.callTimeout) {
+                once.resume(.failure(HelperClientError.unavailable("the helper did not answer in time")))
+            }
             let proxy = connection.remoteObjectProxyWithErrorHandler { @Sendable error in
                 once.resume(.failure(HelperClientError.unavailable(error.localizedDescription)))
             }

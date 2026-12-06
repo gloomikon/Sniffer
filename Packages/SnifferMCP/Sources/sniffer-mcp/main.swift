@@ -23,7 +23,7 @@ let socketPath = ProcessInfo.processInfo.environment["SNIFFER_CONTROL_SOCKET"] ?
 let server = MCPServer(client: ControlClient(socketPath: socketPath), log: logLine)
 
 do {
-    try await server.run(lines: FileHandle.standardInput.bytes.lines, write: writeLine)
+    try await server.run(lines: MCPServer.lines(fromFileDescriptor: STDIN_FILENO), write: writeLine)
 } catch {
     logLine("stdin failed: \(error)")
     exit(1)

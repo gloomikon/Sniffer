@@ -7,6 +7,8 @@ enum HelperInstallerError: Error, LocalizedError, Equatable {
     case codeSignature(String)
     case cancelled
     case scriptFailed(String)
+    /// Debug builds and builds without the hardened runtime are refused by the helper.
+    case notInstalledBuild
 
     var errorDescription: String? {
         switch self {
@@ -14,6 +16,7 @@ enum HelperInstallerError: Error, LocalizedError, Equatable {
         case .codeSignature(let detail): "Cannot read the code signature: \(detail)"
         case .cancelled: "Installation was cancelled."
         case .scriptFailed(let message): "The helper could not be installed: \(message)"
+        case .notInstalledBuild: "Install Sniffer with `make install` to use the system proxy."
         }
     }
 }
@@ -30,6 +33,17 @@ enum HelperInstaller {
     /// as the only allowed caller and (re)loads the launch daemon. Shows one admin prompt.
     @MainActor
     static func install() throws {
+        #if DEBUG
+        throw HelperInstallerError.notInstalledBuild
+        #else
+        try installChecked()
+        #endif
+    }
+
+    @MainActor
+    private static func installChecked() throws {
+        // The helper refuses callers without the hardened runtime (or with get-task-allow); don't pin one.
+        guard try currentAppIsHardened() else { throw HelperInstallerError.notInstalledBuild }
         let helperURL = Bundle.main.bundleURL
             .appending(path: HelperConstants.bundleSubdirectory)
             .appending(path: HelperConstants.label)
@@ -38,7 +52,12 @@ enum HelperInstaller {
         }
         let script = try installScript(
             helperSourcePath: helperURL.path,
-            helperRequirement: requirementForCode(at: helperURL),
+            // Baked in at build time from the helper this app was built with, never read from the bundle now:
+            // a same-user process could have swapped the bundled binary.
+            helperRequirement: requirement(
+                identifier: HelperConstants.label,
+                designatedRequirement: HelperBuildInfo.helperDesignatedRequirement
+            ),
             allowedCallerRequirements: [currentAppRequirement()],
             launchdPlist: launchdPlistData()
         )
@@ -79,6 +98,28 @@ enum HelperInstaller {
             throw HelperInstallerError.codeSignature("SecCodeCopyStaticCode failed")
         }
         return try requirement(for: staticCode)
+    }
+
+    /// True when the running app is signed with the hardened runtime and without get-task-allow.
+    static func currentAppIsHardened() throws -> Bool {
+        var code: SecCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code else {
+            throw HelperInstallerError.codeSignature("SecCodeCopySelf failed")
+        }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else {
+            throw HelperInstallerError.codeSignature("SecCodeCopyStaticCode failed")
+        }
+        var info: CFDictionary?
+        let flags = SecCSFlags(rawValue: kSecCSSigningInformation | kSecCSRequirementInformation)
+        guard SecCodeCopySigningInformation(staticCode, flags, &info) == errSecSuccess, let info = info as? [String: Any] else {
+            throw HelperInstallerError.codeSignature("no signing information")
+        }
+        let codeFlags = (info[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
+        let runtime: UInt32 = 0x10000 // kSecCodeSignatureRuntime
+        let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any]
+        let debuggable = (entitlements?["com.apple.security.get-task-allow"] as? Bool) == true
+        return codeFlags & runtime != 0 && !debuggable
     }
 
     static func requirementForCode(at url: URL) throws -> String {
@@ -132,6 +173,8 @@ enum HelperInstaller {
             "Program": HelperConstants.installedBinaryPath,
             "MachServices": [HelperConstants.machServiceName: true],
             "RunAtLoad": true,
+            // Relaunch only after a crash (it then restores the saved settings); clean exits stay down.
+            "KeepAlive": ["SuccessfulExit": false],
         ]
         return try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
     }

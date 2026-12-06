@@ -38,6 +38,8 @@ public struct RPCError: Codable, Sendable, Hashable, Error {
     public static let refusedCode = -32001
     /// Server-defined: no such request/rule/folder.
     public static let notFoundCode = -32002
+    /// Server-defined: too many concurrent requests on one connection.
+    public static let tooManyRequestsCode = -32003
 
     public static func parseError(_ message: String = "Parse error") -> RPCError { .init(code: parseErrorCode, message: message) }
     public static func invalidRequest(_ message: String = "Invalid request") -> RPCError { .init(code: invalidRequestCode, message: message) }

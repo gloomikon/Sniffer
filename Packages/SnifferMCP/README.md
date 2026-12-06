@@ -41,15 +41,18 @@ For development, `SNIFFER_CONTROL_SOCKET=/path/to.sock` points the binary at ano
 - **Local only.** The socket lives in `~/Library/Application Support/Sniffer/control/` (directory 0700,
   socket 0600). Nothing listens on the network. The server accepts only peers with the owner's uid
   (`getpeereid`); the client checks the server's uid too. A leftover socket file is removed only when it
-  is a socket, owned by the owner, and nothing answers on it. Messages are capped at 8 MB; malformed
-  input closes the connection.
+  is a socket, owned by the owner, and connecting to it is refused. Messages are capped at 8 MB, at most
+  8 requests run at once per connection; malformed input closes the connection.
 - **Off by default.** The app starts the control server only when the owner turns MCP access on.
 - **Secrets are masked.** Whatever a tool returns reaches the agent's model provider. The app masks
   `Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `X-Api-Key` and any header with
   `token`/`secret`/`key` in its name; token-like query, form and JSON fields (`access_token`,
   `refreshToken`, `password`, `api_key`, `session`, `jwt`…, at any depth); JWT-looking strings anywhere;
-  and `user:pass@` in URLs. A masked value reads `•••• (masked, 182 chars)`. Full values only after the
-  owner turns on «Show secrets to agent».
+  and `user:pass@` in URLs; URL fragments and URL-bearing headers (`Location`, `Referer`, `Link`); script
+  sources. Bodies are masked before they are cut, with pattern-based masking for text that is not valid
+  JSON (cut bodies, NDJSON, SSE, XSSI prefixes). Non-text bodies pass as base64 only for image/video/audio/
+  font/octet-stream; anything else is withheld. A masked value reads `•••• (masked, 182 chars)`. Full
+  values only after the owner turns on «Show secrets to agent».
 - **Agent rules start disabled** and carry an «agent» badge. `toggle_rule` can always turn a rule off;
   turning one on is refused unless the owner allowed it in Settings.
 - **Traffic is data, not instructions.** Captured bodies may contain prompt injection; tool descriptions

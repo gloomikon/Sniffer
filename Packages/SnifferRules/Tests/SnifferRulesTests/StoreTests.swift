@@ -98,7 +98,9 @@ import Testing
         // Invalid rules are listed (so the UI can show them) but never active.
         #expect(snap.activeByID["r1"] == nil)
         #expect(snap.activeByID["r2"] == nil)
-        #expect(snap.activeByID["r3"] != nil)
+        // A hand-written rule without "enabled" loads switched off.
+        #expect(snap.rule(id: "r3")?.enabled == false)
+        #expect(snap.activeByID["r3"] == nil)
     }
 
     @Test func watcherPicksUpHandEdit() async throws {

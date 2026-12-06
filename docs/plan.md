@@ -4,27 +4,34 @@ Source of truth for scope: `docs/features.md`. Design: link in `CLAUDE.md`.
 
 ## Architecture
 
-- `Packages/SnifferCore` — local SwiftPM package, no UI. Built and tested with `swift test` (fast, no Xcode project needed).
-  - `ProxyServer` — SwiftNIO server on 127.0.0.1:9090. HTTP/1.1 forward proxy (absolute-form requests) and `CONNECT` tunnels.
-    For a CONNECT host on the decode list: terminate TLS with a leaf cert, parse HTTP/1.1 inside, forward to the real host over TLS
-    (with normal certificate validation via NIOSSL + system trust roots). Hosts not on the list: blind byte tunnel, logged as one CONNECT row.
-    ALPN offers `http/1.1` only, so clients never pick HTTP/2 through us (HTTP/2 later).
-  - `CertificateAuthority` — P-256 root CA generated with `swift-certificates`/`swift-crypto` on first use.
-    Private key stored only in the Keychain (generic password item, this-device-only, not synced). Leaf certs per host signed on demand,
-    cached in memory (LRU). Root cert (public part) exported as DER/PEM for installing.
-  - `Exchange` model — request/response (method, url, headers, body, status, timings, sizes, client process, rule applied).
-    Bodies capped in memory (e.g. 10 MB per body, the rest dropped with a flag). Traffic lives only in memory for MVP (no disk), cleared on quit.
-  - `ClientResolver` — maps a connection's source port to a PID (libproc: `proc_listpids` + `proc_pidfdinfo` socket info), then PID to
-    executable path. Paths under `~/Library/Developer/CoreSimulator/Devices/<udid>/` → simulator device + app name (device name from `simctl list -j`, cached).
-  - `RulesStore` — folders on disk `~/Library/Application Support/Sniffer/Rules/<folder>/` with `folder.json` + `<rule>.json` + body/script files.
-    File watcher reloads on change. Rule kinds: `mapLocal` (pattern, method, status, headers, body file), `script` (pattern, JS file).
-  - `ScriptEngine` — JavaScriptCore, one `JSContext` per rule, runs off the main actor with a timeout; `onRequest(req)`, `onResponse(req, res)`, `console.log`.
-  - `SimulatorCertInstaller` — `xcrun simctl list -j devices booted`, `simctl keychain <udid> add-root-cert <pem>`, and removal via `simctl keychain <udid> reset` is too broad — instead track what we installed and re-add/remove only ours (check what `simctl keychain` supports at implementation time).
-  - `ControlServer` — Unix domain socket in `~/Library/Application Support/Sniffer/control.sock`, mode 0600, JSON-RPC, used by the MCP binary.
-- `SnifferMCP` — executable target in the same package: stdio MCP server, translates tool calls to `ControlServer` calls. Copied into the app bundle.
-- `SnifferHelper` — root launch daemon (`/Library/LaunchDaemons/com.gloomikon.sniffer.helper.plist` + binary in `/Library/PrivilegedHelperTools/`), installed by the app with one `osascript … with administrator privileges` prompt. No SMAppService: builds are ad-hoc signed, no Apple account. XPC Mach service. Only operations: read current proxy settings, set web/secure proxy to 127.0.0.1:<port> on enabled services, restore saved settings. Caller check: code signature identifier + path `/Applications/Sniffer.app` (ad-hoc has no team ID, so the helper's power is kept minimal by design).
-- `Sniffer` app — SwiftUI shell, `NSTableView` (via `NSViewRepresentable`) for the request list (thousands of rows), `NSTextView` for bodies.
-  Observable `TrafficStore` on the main actor, fed in batches (every ~100 ms) from the proxy.
+Status 2026-12-06: milestones 1–6 implemented; see «Not verified yet» below.
+
+- `Packages/SnifferCore` — proxy engine, no UI (`swift test`).
+  - `ProxyServer` / `ProxyConnectionHandler` — SwiftNIO on 127.0.0.1:9190. HTTP/1.1 forward proxy and `CONNECT`.
+    Hosts on the decode list (`DecodePolicy`, Apple domains excluded by default) are decoded: TLS terminated with a per-host leaf,
+    HTTP/1.1 parsed inside, forwarded over TLS with full certificate validation. Others: opaque byte tunnel, one row.
+    ALPN `http/1.1` only. Client TLS failures (pinning, untrusted root) become failed rows with an explanation.
+  - `TrafficInterceptor` — hook the app implements for rules: cheap `mightIntercept`, async request decision
+    (forward changed / respond), response hooks on a buffered response. Intercepted requests ask upstream for `identity` encoding.
+  - `CertificateAuthority` + `KeychainRootStore` — P-256 root, non-extractable key in the login Keychain (separate Debug/Release items),
+    certificate PEM in Application Support. Leaf certs cached per host.
+  - `ClientResolver` — libproc: source port → pid → app bundle; simulator device name from the device's `device.plist`.
+- `Packages/SnifferRules` — rule folders on disk (`~/Library/Application Support/Sniffer/Rules`), Map Local and JavaScriptCore scripts
+  (`SCRIPTING.md`), matcher with a regex time limit, per-rule script state, time limits and a circuit breaker.
+- `Packages/SnifferMCP` — `SnifferControl` (JSON-RPC over a 0600 Unix socket, DTOs, `SecretMasker`), `SnifferMCPServer` + `sniffer-mcp`
+  (stdio MCP server shipped in `Sniffer.app/Contents/MacOS`).
+- `SnifferHelper` — root launch daemon (XPC), installed with one admin prompt (`HelperInstaller`, no SMAppService: ad-hoc signing).
+  Saves and restores the Mac's web proxy settings incl. bypass list; restores on disable, on the app's connection drop, on SIGTERM and at launch.
+  Callers checked by code-signing requirement pinned at install; the app bakes the helper's own requirement in at build time.
+- `Sniffer` app — `AppModel` wires `CaptureController`, `CertificateController` (simulators via `simctl` + TrustStore, Mac trust via `security`),
+  `RulesController`, `SystemProxyController`, `MCPController` (control socket, owner policy). UI in `Sniffer/UI` (NSTableView list, Rules, Setup,
+  Settings, menu bar). Quitting restores the system proxy before exit.
+
+## Not verified yet (needs the owner)
+
+- Helper install, system proxy on/off and restore on a real Mac (needs the admin password; never run by agents).
+- Simulator apps end to end through the system proxy, incl. what bypasses (Firestore gRPC, HTTP/3, pinned apps).
+- Installing on the work Mac from a fresh clone (`make install`).
 
 ## Milestones (each ends with build + tests + reviewers)
 
@@ -32,7 +39,7 @@ Source of truth for scope: `docs/features.md`. Design: link in `CLAUDE.md`.
 
 1. **Scaffold + plain capture.** project.yml, package, HTTP forward proxy + CONNECT blind tunnel, TrafficStore, bare table + detail (full design after the owner's ok). Dev-only proxy toggle via `osascript … with administrator privileges` + `networksetup` until the helper exists. Verify: `curl -x http://127.0.0.1:9090 http://example.com` and `https://…` appear in the list.
 2. **HTTPS decoding.** CA generation in Keychain, leaf certs, MITM for decode-list hosts, Setup screen: trust root in Mac login keychain (`security add-trusted-cert`, user prompt), install/remove in booted simulators. Client attribution (simulator → app). Verify: `curl --cacert root.pem -x … https://example.com` decoded; a booted simulator's Safari request shows decoded.
-3. **System proxy via helper.** SMAppService daemon + XPC, save/restore previous settings, crash recovery at next launch, restore on quit. Verify: toggle on → simulator app traffic shows up with no manual config; quit → settings back.
+3. **System proxy via helper.** Launch daemon installed with one admin prompt + XPC, save/restore previous settings, crash recovery at next launch, restore on quit. Verify: toggle on → simulator app traffic shows up with no manual config; quit → settings back.
 4. **Rules.** Folders on disk, Map Local, scripts, Rules screen, «Map Local…»/«Script…» from a captured request, rule badges. Verify with unit tests + curl.
 5. **MCP.** ControlServer + SnifferMCP + Settings toggle, masking of secrets, agent rules start disabled. Verify with `claude mcp add` and a scripted MCP session.
 6. **Polish.** Menu bar extra, filters (type chips, query syntax), pins, copy as cURL/URL/body, JSON tree.

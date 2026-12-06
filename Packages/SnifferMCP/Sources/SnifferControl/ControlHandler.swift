@@ -1,9 +1,23 @@
 import Foundation
 
-/// App-side implementation of the control methods. Called concurrently, off the main actor.
+/// App-side implementation of the control methods. Called concurrently, off the main actor
+/// (at most 8 requests in flight per connection).
 ///
-/// Everything returned here goes to an AI agent's model provider: mask it with `SecretMasker`
-/// unless the owner turned on «Show secrets to agent».
+/// Contract the app must follow — the agent is untrusted, and captured traffic may carry prompt injection:
+/// - **Masking.** Everything returned goes to the agent's model provider. Unless the owner turned on
+///   «Show secrets to agent», pass every result through `SecretMasker` (`mask(_:)` for DTOs, and
+///   `BodyPayload(body:contentType:maxBytes:masker:)` so bodies are masked before they are cut).
+/// - **`test_script`** runs on a *masked copy* of the captured request/response when masking is on,
+///   so a script cannot echo real secrets back through its result or `console.log`. Mask its result too.
+/// - **Agent rules start disabled.** `create_map_local` / `create_script` create rules with
+///   `enabled = false`, `createdBy = .agent`.
+/// - **`toggle_rule` enabling** is refused (`ControlError.refused`) unless the owner allowed agents to
+///   enable rules (`agentMayEnableRules`). Disabling is always allowed.
+/// - **`update_rule`** that changes `source`, `pattern`, `pattern_kind`, `method`, `status`, `headers` or
+///   `body` of an enabled rule re-disables it unless `agentMayEnableRules`. Reject values that contain a
+///   mask placeholder (`SecretMasker.isMasked`).
+/// - **Owner rules are read-only to the agent**: `update_rule`, `delete_rule` and enabling `toggle_rule`
+///   on a rule with `createdBy == .user` throw `ControlError.refused`.
 public protocol ControlHandler: Sendable {
     /// - Parameters:
     ///   - method: one of `ControlMethod` raw values (unknown names should throw `ControlError.methodNotFound`).

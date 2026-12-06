@@ -218,6 +218,10 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
             if let interceptor = server.interceptor,
                interceptor.mightIntercept(method: pending.head.method.rawValue, url: pending.target.url) {
                 pending.interceptor = interceptor
+                // Rules read and rewrite bodies as text: ask the server for an uncompressed response.
+                if pending.head.headers.contains(name: "Accept-Encoding") {
+                    pending.head.headers.replaceOrAdd(name: "Accept-Encoding", value: "identity")
+                }
                 state = .intercepting(pending)
                 server.emit(pending.exchange)
                 intercept(pending, interceptor: interceptor, context: context)
@@ -462,7 +466,7 @@ extension ProxyConnectionHandler {
     /// Copies a rule's changes into the pending request. False when the new URL can't be used.
     private func applyChanges(_ request: InterceptedRequest, to pending: inout Pending) -> Bool {
         if request.url != pending.target.url {
-            guard let target = ProxyTarget(absoluteURI: request.url, allowed: [.http, .https]) else { return false }
+            guard let target = ProxyTarget(absoluteURI: request.url, allowed: [.http, .https]), !isSelf(target) else { return false }
             pending.target = target
             pending.exchange.url = target.url
             pending.exchange.host = target.host
@@ -481,6 +485,12 @@ extension ProxyConnectionHandler {
         return true
     }
 
+    static func isValidHeader(name: String, value: String) -> Bool {
+        let tokenCharacters = Set("!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        return !name.isEmpty && name.allSatisfy { tokenCharacters.contains($0) }
+            && !value.contains(where: { $0 == "\r" || $0 == "\n" || $0 == "\0" })
+    }
+
     /// Sends a response made by a rule (Map Local, a script, or a rewritten real response).
     private func sendRuleResponse(_ response: InterceptedResponse, pending: Pending, context: ChannelHandlerContext) {
         var pending = pending
@@ -488,8 +498,11 @@ extension ProxyConnectionHandler {
         Self.removeHopByHop(&headers)
         headers.remove(name: "content-length")
         headers.remove(name: "transfer-encoding")
-        let status = (100...999).contains(response.status) ? response.status : 500
-        let bodyless = pending.head.method == .HEAD || status == 204 || status == 304 || status < 200
+        // A rule can't send an informational (1xx) or out-of-range status: the client would wait forever.
+        let status = (200...599).contains(response.status) ? response.status : 502
+        let bodyless = pending.head.method == .HEAD || status == 204 || status == 304
+        // Header names/values with control characters would make the encoder fail the connection.
+        headers = HTTPHeaders(headers.filter { Self.isValidHeader(name: $0.name, value: $0.value) }.map { ($0.name, $0.value) })
         if !bodyless {
             headers.add(name: "content-length", value: String(response.body.count))
         }
