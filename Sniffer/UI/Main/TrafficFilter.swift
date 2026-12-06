@@ -275,6 +275,10 @@ final class TrafficListModel {
     private(set) var anyRules = false
     /// The count `rows` was filtered from.
     private(set) var total = 0
+    /// The request that arrived last in the whole store (unfiltered) when `rows` was built, and its arrival
+    /// position (never reused, so it only grows): Auto Select tells new arrivals from filter changes with it.
+    private(set) var newestID = 0
+    private(set) var newestPosition = -1
 
     @ObservationIgnored private var positions: [Int] = []
     @ObservationIgnored private var store: TrafficStore?
@@ -318,6 +322,7 @@ final class TrafficListModel {
         let filter = filter
         let revision = store.revision
         let epoch = store.epoch
+        let newest = (id: store.exchanges.last?.id ?? 0, position: store.meta.last?.position ?? -1)
         if !filterChanged, epoch == processedEpoch, let changes = store.changes(since: processedRevision, epoch: epoch) {
             Task {
                 let (appended, updated) = await Task.detached(priority: .userInitiated) {
@@ -327,7 +332,7 @@ final class TrafficListModel {
                     return (appended, updated)
                 }.value
                 merge(appended: appended, updated: updated)
-                finish(revision: revision, epoch: epoch)
+                finish(revision: revision, epoch: epoch, newest: newest)
             }
         } else {
             filterChanged = false
@@ -354,7 +359,7 @@ final class TrafficListModel {
                 anyRules = rows.contains { !$0.appliedRules.isEmpty }
                 pruneDropped()
                 generation += 1
-                finish(revision: revision, epoch: epoch)
+                finish(revision: revision, epoch: epoch, newest: newest)
             }
         }
     }
@@ -409,7 +414,11 @@ final class TrafficListModel {
         return true
     }
 
-    private func finish(revision: Int, epoch: Int) {
+    private func finish(revision: Int, epoch: Int, newest: (id: Int, position: Int)) {
+        if newest.position > newestPosition {
+            newestID = newest.id
+            newestPosition = newest.position
+        }
         processedRevision = revision
         processedEpoch = epoch
         total = store?.exchanges.count ?? 0
