@@ -37,7 +37,7 @@ public final class ProxyServer: Sendable {
         /// Rules (Map Local, scripts). Nil: traffic passes unchanged.
         public var interceptor: (any TrafficInterceptor)?
 
-        public static let defaultClientWaitLimit = TimeAmount.milliseconds(150)
+        public static let defaultClientWaitLimit = TimeAmount.milliseconds(600)
 
         public init(
             authority: CertificateAuthority? = nil,
