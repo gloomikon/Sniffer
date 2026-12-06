@@ -1,5 +1,6 @@
 import AppKit
 import SnifferCore
+import SnifferRules
 import Synchronization
 import SwiftUI
 
@@ -21,7 +22,10 @@ struct SnifferApp: App {
         .defaultSize(width: 1320, height: 860)
         .commands {
             CaptureCommands(model: model)
+            CertificateCommands(certificates: model.certificates)
+            ToolsCommands(model: model, router: appDelegate.router)
             CommandGroup(replacing: .help) {
+                OpenWindowButton(title: "Welcome to Sniffer", id: WindowID.onboarding)
                 OpenWindowButton(title: "Scripting Help", id: WindowID.scriptingHelp)
             }
         }
@@ -35,11 +39,23 @@ struct SnifferApp: App {
         .defaultSize(width: 1100, height: 780)
         .keyboardShortcut("r", modifiers: [.command, .shift])
 
-        Window("Setup", id: WindowID.setup) {
-            SetupView(model: model)
-                .frame(minWidth: 560, minHeight: 520)
+        Window("Welcome to Sniffer", id: WindowID.onboarding) {
+            OnboardingView(model: model)
+                .environment(appDelegate.router)
         }
-        .defaultSize(width: 640, height: 760)
+        .windowResizability(.contentSize)
+        .windowStyle(.hiddenTitleBar)
+        .defaultPosition(.center)
+
+        Window("Simulator Certificates", id: WindowID.simulatorCertificates) {
+            SimulatorCertificatesView(certificates: model.certificates)
+        }
+        .defaultSize(width: 720, height: 460)
+
+        Window("SSL Proxying List", id: WindowID.sslProxyingList) {
+            SSLProxyingListView(certificates: model.certificates)
+        }
+        .defaultSize(width: 640, height: 520)
 
         Window("Scripting Help", id: WindowID.scriptingHelp) {
             ScriptingHelpView()
@@ -100,13 +116,121 @@ private struct CaptureCommands: Commands {
     }
 }
 
+/// The Certificate menu: the root CA on this Mac, in simulators, and as a file.
+private struct CertificateCommands: Commands {
+    let certificates: CertificateController
+
+    var body: some Commands {
+        CommandMenu("Certificate") {
+            Button("Install Certificate on this Mac…") { Task { await trustOnMac() } }
+                .disabled(certificates.status != .ready || certificates.trustedOnMac || certificates.busy.contains("mac"))
+            Menu("Install Certificate on iOS") {
+                OpenWindowButton(title: "Simulators…", id: WindowID.simulatorCertificates)
+            }
+            Divider()
+            Button("Export Certificate…") { exportCertificate() }
+                .disabled(certificates.status != .ready)
+            Divider()
+            Button("Remove Certificate from this Mac") { confirmRemoveFromMac() }
+                .disabled(!certificates.trustedOnMac || certificates.busy.contains("mac"))
+        }
+    }
+
+    private func trustOnMac() async {
+        certificates.lastError = nil
+        await certificates.trustOnMac()
+        if let error = certificates.lastError {
+            showAlert("Couldn't install the certificate on this Mac", error)
+        } else if certificates.trustedOnMac {
+            showAlert("Certificate installed", "Mac apps now accept Sniffer's certificate for the domains you decode. Remove it any time from the Certificate menu.", style: .informational)
+        }
+    }
+
+    private func exportCertificate() {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "Sniffer Root CA.pem"
+        panel.allowedContentTypes = [.init(filenameExtension: "pem") ?? .data]
+        panel.message = "The certificate only (no private key). Install it on a device to decode its HTTPS through Sniffer."
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            try certificates.exportCertificate(to: url)
+        } catch {
+            showAlert("Couldn't export the certificate", error.localizedDescription)
+        }
+    }
+
+    private func confirmRemoveFromMac() {
+        let alert = NSAlert()
+        alert.messageText = "Remove Sniffer's certificate from this Mac?"
+        alert.informativeText = "Mac apps will stop accepting decoded HTTPS. Simulators keep their own copy. macOS may ask for your password."
+        alert.addButton(withTitle: "Remove")
+        alert.addButton(withTitle: "Cancel")
+        alert.buttons.first?.hasDestructiveAction = true
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        Task {
+            certificates.lastError = nil
+            await certificates.untrustOnMac()
+            if let error = certificates.lastError { showAlert("Couldn't remove the certificate", error) }
+        }
+    }
+
+    private func showAlert(_ title: String, _ message: String, style: NSAlert.Style = .warning) {
+        let alert = NSAlert()
+        alert.alertStyle = style
+        alert.messageText = title
+        alert.informativeText = message
+        alert.runModal()
+    }
+}
+
+/// The Tools menu: decode list and rules.
+private struct ToolsCommands: Commands {
+    let model: AppModel
+    let router: AppRouter
+
+    var body: some Commands {
+        CommandMenu("Tools") {
+            OpenWindowButton(title: "SSL Proxying List…", id: WindowID.sslProxyingList)
+            Divider()
+            RulesButton(title: "Map Local…", kind: .mapLocal, model: model, router: router)
+            RulesButton(title: "Scripting…", kind: .script, model: model, router: router)
+            RulesButton(title: "Rules…", kind: nil, model: model, router: router)
+        }
+    }
+}
+
+/// Opens the Rules window; for a kind, jumps to the first rule of that kind unless one is already selected.
+private struct RulesButton: View {
+    let title: String
+    let kind: RuleKind?
+    let model: AppModel
+    let router: AppRouter
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button(title) {
+            if let kind {
+                let current = router.selectedRuleID.flatMap { model.rules.rule(id: $0) }
+                if current?.kind != kind,
+                   let first = model.rules.folders.lazy.flatMap(\.rules).first(where: { $0.kind == kind }) {
+                    router.selectedRuleID = first.id
+                }
+            }
+            openWindow(id: WindowID.rules)
+        }
+    }
+}
+
 private struct OpenWindowButton: View {
     let title: String
     let id: String
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Button(title) { openWindow(id: id) }
+        Button(title) {
+            openWindow(id: id)
+            NSApp.activate()
+        }
     }
 }
 

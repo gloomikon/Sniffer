@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// Window-to-window state: which rule the Rules window shows, whether the first-run Setup sheet was seen.
+/// Window-to-window state: which rule the Rules window shows, whether onboarding was finished or skipped.
 @Observable
 final class AppRouter {
     /// The rule selected in the Rules window. Set it before opening the window to jump to a rule.
@@ -11,12 +11,16 @@ final class AppRouter {
     /// Folders that "Turn Off All Rules" switched off, so they can be turned back on.
     var foldersTurnedOff: [String] = []
 
-    private static let setupSeenKey = "setupSheetSeen"
+    private static let onboardingSeenKey = "onboardingSeen"
 
-    var setupSheetSeen: Bool {
-        get { UserDefaults.standard.bool(forKey: Self.setupSeenKey) }
-        set { UserDefaults.standard.set(newValue, forKey: Self.setupSeenKey) }
+    /// Set by "Install & Start" or "Not Now" in the Welcome window. Until then the window opens at launch;
+    /// afterwards a missing helper (after a rebuild) shows only the main window's banner.
+    var onboardingSeen: Bool = UserDefaults.standard.bool(forKey: AppRouter.onboardingSeenKey) {
+        didSet { UserDefaults.standard.set(onboardingSeen, forKey: Self.onboardingSeenKey) }
     }
+
+    /// The "helper missing" banner was closed for this session.
+    var helperBannerDismissed = false
 }
 
 /// Domains pinned to the top of the sidebar, kept in UserDefaults.

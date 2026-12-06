@@ -239,5 +239,4 @@ enum WindowID {
     static let main = "main"
     static let scriptingHelp = "scripting-help"
     static let rules = "rules"
-    static let setup = "setup"
 }
