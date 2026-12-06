@@ -2,16 +2,26 @@ import Foundation
 import NIOCore
 import NIOHTTP1
 import NIOPosix
+import NIOSSL
+import NIOTLS
 
 /// Handles one client connection to the proxy.
 ///
-/// Plain HTTP: reads the request, sends it upstream on a fresh connection, streams the response back
-/// (with back-pressure) and records both. One request at a time per connection; pipelined requests wait.
+/// Plain HTTP: reads the request, lets rules decide (answer, change, or pass), sends it upstream on a fresh
+/// connection, streams the response back (with back-pressure) and records both. One request at a time per
+/// connection; pipelined requests wait.
 ///
-/// CONNECT: opens a TCP connection to the target, answers `200`, then swaps the HTTP handlers for a byte glue.
+/// CONNECT to a decoded host: answers `200`, terminates TLS with a leaf certificate from Sniffer's CA and
+/// installs a second instance of this handler (`tlsOrigin` set) that treats the requests inside like plain
+/// ones, sending them upstream over verified TLS.
+///
+/// CONNECT to any other host: opens a TCP connection to the target, answers `200`, then swaps the HTTP
+/// handlers for a byte glue.
 final class ProxyConnectionHandler {
     /// Requests with a bigger body are refused with 413: the body is held in memory until sent.
     static let maxForwardedRequestBody = 100 * 1024 * 1024
+    /// Responses held back for rule scripts above this size fail with 502.
+    static let maxBufferedResponseBody = 100 * 1024 * 1024
 
     private enum Name {
         static let encoder = "sniffer.http.encoder"
@@ -26,20 +36,32 @@ final class ProxyConnectionHandler {
         var keepAlive: Bool
         /// HEAD, 204, 304: the response is sent without a body whatever its headers say.
         var suppressResponseBody = false
+        /// Rules whose response hook runs before the client sees the response.
+        var responseHooks: [String] = []
+        var interceptor: (any TrafficInterceptor)?
+        /// The request as rules last saw it (input for response hooks).
+        var interceptedRequest: InterceptedRequest?
+        /// Response held back while hooks are pending.
+        var bufferedHead: HTTPResponseHead?
+        var bufferedBody: ByteBuffer?
     }
 
     private enum State {
         case idle
         case readingRequest(Pending)
+        /// The request is complete; rules are deciding what to do with it.
+        case intercepting(Pending)
         case forwarding(Pending)
         /// CONNECT received; waiting for the upstream TCP connection.
         case connecting(Exchange)
-        /// Upstream connected; HTTP handlers are being swapped for the glue.
+        /// HTTP handlers are being swapped for the glue or for TLS.
         case tunnelReady
         case closed
     }
 
     private let server: ProxyServer
+    /// Set when this handler serves requests inside a decoded CONNECT tunnel.
+    private let tlsOrigin: ProxyTarget?
     private var state = State.idle
     private var context: ChannelHandlerContext?
     private var upstream: Channel?
@@ -49,25 +71,40 @@ final class ProxyConnectionHandler {
     private var upstreamWaitingForClient = false
     /// Request parts that arrived while a response was still streaming.
     private var queuedParts: [HTTPServerRequestPart] = []
-    /// Bytes that arrived after CONNECT but before the glue was in place.
+    /// Bytes that arrived after CONNECT but before the glue or TLS was in place.
     private var bufferedTunnelReads: [NIOAny] = []
+    private var client: Client?
+    private var tlsHandshakeDone = false
+    private var tlsFailureRecorded = false
+    /// Decoding starts while the decoder is still mid-message: the CONNECT's `.end` part follows the head.
+    private var expectingConnectEnd = false
 
-    private init(server: ProxyServer) {
+    private init(server: ProxyServer, tlsOrigin: ProxyTarget? = nil, client: Client? = nil) {
         self.server = server
+        self.tlsOrigin = tlsOrigin
+        self.client = client
     }
 
     static func install(on channel: Channel, server: ProxyServer) throws {
-        // Framing is done by hand (see `clientResponseHead`): a standalone encoder can't know a response
-        // answers HEAD, and its automatic framing would add a chunked terminator to such a response.
-        var encoderConfiguration = HTTPResponseEncoder.Configuration()
-        encoderConfiguration.automaticallySetFramingHeaders = false
         let sync = channel.pipeline.syncOperations
-        try sync.addHandler(HTTPResponseEncoder(configuration: encoderConfiguration), name: Name.encoder)
-        try sync.addHandler(
-            ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)),
-            name: Name.decoder
-        )
+        try sync.addHandler(makeEncoder(), name: Name.encoder)
+        try sync.addHandler(ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)), name: Name.decoder)
         try sync.addHandler(ProxyConnectionHandler(server: server))
+    }
+
+    /// Framing is done by hand (see `clientResponseHead`): a standalone encoder can't know a response
+    /// answers HEAD, and its automatic framing would add a chunked terminator to such a response.
+    private static func makeEncoder() -> HTTPResponseEncoder {
+        var configuration = HTTPResponseEncoder.Configuration()
+        configuration.automaticallySetFramingHeaders = false
+        return HTTPResponseEncoder(configuration: configuration)
+    }
+
+    private var isBusy: Bool {
+        switch state {
+        case .intercepting, .forwarding: true
+        default: false
+        }
     }
 }
 
@@ -80,10 +117,17 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
 
     func handlerAdded(context: ChannelHandlerContext) {
         self.context = context
+        if client == nil, let port = context.channel.remoteAddress?.port {
+            let owner = NIOLoopBound(self, eventLoop: context.eventLoop)
+            let loop = context.eventLoop
+            server.resolveClient(sourcePort: port) { client in
+                loop.execute { owner.value.clientResolved(client) }
+            }
+        }
     }
 
     func handlerRemoved(context: ChannelHandlerContext) {
-        // Hand any early tunnel bytes to the glue that now follows us.
+        // Hand any early tunnel bytes to the handler that now follows us (glue or TLS).
         let buffered = bufferedTunnelReads
         bufferedTunnelReads = []
         for data in buffered {
@@ -95,18 +139,40 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
         self.context = nil
     }
 
+    private func clientResolved(_ client: Client?) {
+        guard let client else { return }
+        self.client = client
+        switch state {
+        case .readingRequest(var pending):
+            pending.exchange.client = client
+            state = .readingRequest(pending)
+        case .intercepting(var pending):
+            pending.exchange.client = client
+            state = .intercepting(pending)
+        case .forwarding(var pending):
+            pending.exchange.client = client
+            state = .forwarding(pending)
+        default:
+            break
+        }
+    }
+
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         switch state {
         case .connecting:
             // Still HTTP-decoded here; the only part expected is the CONNECT's `.end`.
             return
         case .tunnelReady:
-            // The decoder is gone: these are raw bytes for the glue.
+            if expectingConnectEnd {
+                expectingConnectEnd = false
+                return
+            }
+            // The decoder is gone: these are raw bytes for the glue or TLS.
             bufferedTunnelReads.append(data)
             return
         case .closed:
             return
-        case .forwarding:
+        case .forwarding, .intercepting:
             // A pipelined request: keep it until the current response is done.
             queuedParts.append(unwrapInboundIn(data))
             return
@@ -124,7 +190,11 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
                 return
             }
             if head.method == .CONNECT {
-                startTunnel(head, context: context)
+                if tlsOrigin != nil {
+                    respondError(.badRequest, message: "CONNECT inside a decoded tunnel is not supported.", context: context)
+                } else {
+                    startTunnel(head, context: context)
+                }
             } else {
                 startRequest(head, context: context)
             }
@@ -144,16 +214,24 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
             state = .readingRequest(pending)
 
         case .end:
-            guard case .readingRequest(let pending) = state else { return }
-            state = .forwarding(pending)
-            server.emit(pending.exchange)
-            forward(pending, context: context)
+            guard case .readingRequest(var pending) = state else { return }
+            if let interceptor = server.interceptor,
+               interceptor.mightIntercept(method: pending.head.method.rawValue, url: pending.target.url) {
+                pending.interceptor = interceptor
+                state = .intercepting(pending)
+                server.emit(pending.exchange)
+                intercept(pending, interceptor: interceptor, context: context)
+            } else {
+                state = .forwarding(pending)
+                server.emit(pending.exchange)
+                forward(pending, context: context)
+            }
         }
     }
 
     func read(context: ChannelHandlerContext) {
         // Back-pressure: don't read the next request while one is in flight.
-        if case .forwarding = state {
+        if isBusy {
             pendingRead = true
         } else {
             context.read()
@@ -168,16 +246,25 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
         context.fireChannelWritabilityChanged()
     }
 
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if case .handshakeCompleted = event as? TLSUserEvent {
+            tlsHandshakeDone = true
+        }
+        context.fireUserInboundEventTriggered(event)
+    }
+
     func channelInactive(context: ChannelHandlerContext) {
         switch state {
-        case .forwarding(var pending):
+        case .forwarding(var pending), .intercepting(var pending):
             pending.exchange.state = .failed("Client closed the connection")
             finish(pending.exchange)
         case .connecting(var exchange):
             exchange.state = .failed("Client closed before the tunnel was established")
             finish(exchange)
         default:
-            break
+            if tlsOrigin != nil, !tlsHandshakeDone {
+                recordTLSFailure("The client closed the connection during the TLS handshake. It may not trust Sniffer's root certificate.")
+            }
         }
         state = .closed
         upstream?.close(promise: nil)
@@ -186,20 +273,45 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
     }
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
+        if tlsOrigin != nil, !tlsHandshakeDone {
+            recordTLSFailure(Self.describeHandshakeFailure(error))
+            state = .closed
+            context.close(promise: nil)
+            return
+        }
         switch state {
         case .idle, .readingRequest:
-            respondError(.badRequest, message: "Bad request: \(error)", context: context)
+            if error is NIOSSLError {
+                // E.g. the client closed without close_notify between requests.
+                state = .closed
+                context.close(promise: nil)
+            } else {
+                respondError(.badRequest, message: "Bad request: \(error)", context: context)
+            }
         default:
             close(context, reason: String(describing: error))
         }
     }
 
     private func startRequest(_ head: HTTPRequestHead, context: ChannelHandlerContext) {
-        guard let target = ProxyTarget(absoluteURI: head.uri) else {
+        let parsed: ProxyTarget?
+        if let origin = tlsOrigin {
+            // Inside a tunnel the connection decides where requests go; the URI only gives the path.
+            if head.uri.hasPrefix("/") || head.uri == "*" {
+                parsed = ProxyTarget(scheme: .https, host: origin.host, port: origin.port, path: head.uri)
+            } else if let absolute = ProxyTarget(absoluteURI: head.uri, allowed: [.https]) {
+                parsed = ProxyTarget(scheme: .https, host: origin.host, port: origin.port, path: absolute.path)
+            } else {
+                parsed = nil
+            }
+        } else {
+            parsed = ProxyTarget(absoluteURI: head.uri)
+        }
+        guard let target = parsed else {
             respondError(.badRequest, message: "Sniffer is a proxy: send requests with an absolute http:// URL.", context: context)
             return
         }
-        if isSelf(target) {
+        if tlsOrigin == nil, isSelf(target) {
             respondError(.loopDetected, message: "Refusing to proxy a request to Sniffer itself.", context: context)
             return
         }
@@ -208,11 +320,12 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
             kind: .http,
             startedAt: Date(),
             method: head.method.rawValue,
-            url: head.uri,
+            url: target.url,
             host: target.host,
             port: target.port
         )
         exchange.requestHeaders = head.headers.map { Header(name: $0.name, value: $0.value) }
+        exchange.client = client
         state = .readingRequest(Pending(
             head: head,
             target: target,
@@ -252,7 +365,7 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
 
     private func close(_ context: ChannelHandlerContext, reason: String) {
         switch state {
-        case .forwarding(var pending):
+        case .forwarding(var pending), .intercepting(var pending):
             pending.exchange.state = .failed(reason)
             finish(pending.exchange)
         case .connecting(var exchange):
@@ -272,9 +385,164 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
         exchange.duration = Date().timeIntervalSince(exchange.startedAt)
         server.emit(exchange)
     }
+
+    /// Ends the current exchange on the client side and moves on to queued requests.
+    private func completeResponse(keepAlive: Bool, context: ChannelHandlerContext) {
+        upstream?.close(promise: nil)
+        upstream = nil
+        upstreamWaitingForClient = false
+        responseHeadSent = false
+        state = .idle
+        let channel = context.channel
+        context.writeAndFlush(wrapOutboundOut(.end(nil))).whenComplete { _ in
+            if !keepAlive { channel.close(promise: nil) }
+        }
+        guard keepAlive else {
+            state = .closed
+            return
+        }
+        let queued = queuedParts
+        queuedParts = []
+        for (index, part) in queued.enumerated() {
+            if isBusy {
+                queuedParts.append(contentsOf: queued[index...])
+                break
+            }
+            handle(part, context: context)
+        }
+        if pendingRead, !isBusy {
+            pendingRead = false
+            context.read()
+        }
+    }
 }
 
-// MARK: - Plain HTTP upstream
+// MARK: - Rules
+
+extension ProxyConnectionHandler {
+    private func intercept(_ pending: Pending, interceptor: any TrafficInterceptor, context: ChannelHandlerContext) {
+        let request = InterceptedRequest(
+            method: pending.head.method.rawValue,
+            url: pending.target.url,
+            headers: pending.head.headers.map { Header(name: $0.name, value: $0.value) },
+            body: pending.body.map { Data($0.readableBytesView) } ?? Data()
+        )
+        let owner = NIOLoopBound(self, eventLoop: context.eventLoop)
+        let loop = context.eventLoop
+        Task {
+            let decision = await interceptor.interceptRequest(request)
+            loop.execute { owner.value.apply(decision, original: request) }
+        }
+    }
+
+    private func apply(_ decision: RequestDecision, original: InterceptedRequest) {
+        guard case .intercepting(var pending) = state, let context else { return }
+        switch decision {
+        case .respond(let response, let applied):
+            pending.exchange.appliedRules = applied
+            state = .forwarding(pending)
+            sendRuleResponse(response, pending: pending, context: context)
+
+        case .forward(let request, let hooks, let applied):
+            pending.exchange.appliedRules = applied
+            if request != original {
+                guard applyChanges(request, to: &pending) else {
+                    state = .forwarding(pending)
+                    upstreamFailed("A rule produced an invalid request URL: \(request.url)")
+                    return
+                }
+            }
+            pending.responseHooks = hooks
+            pending.interceptedRequest = request
+            state = .forwarding(pending)
+            forward(pending, context: context)
+        }
+    }
+
+    /// Copies a rule's changes into the pending request. False when the new URL can't be used.
+    private func applyChanges(_ request: InterceptedRequest, to pending: inout Pending) -> Bool {
+        if request.url != pending.target.url {
+            guard let target = ProxyTarget(absoluteURI: request.url, allowed: [.http, .https]) else { return false }
+            pending.target = target
+            pending.exchange.url = target.url
+            pending.exchange.host = target.host
+            pending.exchange.port = target.port
+        }
+        pending.head.method = HTTPMethod(rawValue: request.method.uppercased())
+        pending.head.headers = HTTPHeaders(request.headers.map { ($0.name, $0.value) })
+        var body = ByteBuffer()
+        body.writeBytes(request.body)
+        pending.body = body
+        pending.exchange.method = pending.head.method.rawValue
+        pending.exchange.requestHeaders = request.headers
+        var captured = Body()
+        captured.append(request.body)
+        pending.exchange.requestBody = captured
+        return true
+    }
+
+    /// Sends a response made by a rule (Map Local, a script, or a rewritten real response).
+    private func sendRuleResponse(_ response: InterceptedResponse, pending: Pending, context: ChannelHandlerContext) {
+        var pending = pending
+        var headers = HTTPHeaders(response.headers.map { ($0.name, $0.value) })
+        Self.removeHopByHop(&headers)
+        headers.remove(name: "content-length")
+        headers.remove(name: "transfer-encoding")
+        let status = (100...999).contains(response.status) ? response.status : 500
+        let bodyless = pending.head.method == .HEAD || status == 204 || status == 304 || status < 200
+        if !bodyless {
+            headers.add(name: "content-length", value: String(response.body.count))
+        }
+        if !pending.keepAlive {
+            headers.add(name: "connection", value: "close")
+        }
+        pending.exchange.statusCode = status
+        pending.exchange.responseHeaders = headers.map { Header(name: $0.name, value: $0.value) }
+        var captured = Body()
+        captured.append(response.body)
+        pending.exchange.responseBody = captured
+        pending.exchange.state = .completed
+
+        context.write(wrapOutboundOut(.head(HTTPResponseHead(
+            version: pending.head.version,
+            status: HTTPResponseStatus(statusCode: status),
+            headers: headers
+        ))), promise: nil)
+        if !bodyless, !response.body.isEmpty {
+            var buffer = context.channel.allocator.buffer(capacity: response.body.count)
+            buffer.writeBytes(response.body)
+            context.write(wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
+        }
+        finish(pending.exchange)
+        completeResponse(keepAlive: pending.keepAlive, context: context)
+    }
+
+    private func runResponseHooks(_ pending: Pending, head: HTTPResponseHead, context: ChannelHandlerContext) {
+        guard let interceptor = pending.interceptor, let request = pending.interceptedRequest else { return }
+        let response = InterceptedResponse(
+            status: Int(head.status.code),
+            headers: head.headers.map { Header(name: $0.name, value: $0.value) },
+            body: pending.bufferedBody.map { Data($0.readableBytesView) } ?? Data()
+        )
+        let hooks = pending.responseHooks
+        let owner = NIOLoopBound(self, eventLoop: context.eventLoop)
+        let loop = context.eventLoop
+        Task {
+            let (rewritten, applied) = await interceptor.interceptResponse(request, response, hooks: hooks)
+            loop.execute { owner.value.responseHooksDone(rewritten, applied: applied) }
+        }
+    }
+
+    private func responseHooksDone(_ response: InterceptedResponse, applied: [String]) {
+        guard case .forwarding(var pending) = state, let context else { return }
+        for name in applied where !pending.exchange.appliedRules.contains(name) {
+            pending.exchange.appliedRules.append(name)
+        }
+        sendRuleResponse(response, pending: pending, context: context)
+    }
+}
+
+// MARK: - Upstream
 
 extension ProxyConnectionHandler {
     /// Headers that only make sense for one connection (RFC 9110 §7.6.1). `upgrade` is dropped too:
@@ -298,12 +566,34 @@ extension ProxyConnectionHandler {
         headers.replaceOrAdd(name: "connection", value: "close")
         // RFC 9112 §3.2.2: a proxy replaces Host with the authority of the request target.
         headers.replaceOrAdd(name: "host", value: pending.target.hostHeader)
+        // The body is sent in one piece, so frame it with a length (rules may have changed it).
+        let hadBodyFraming = headers.contains(name: "content-length") || headers.contains(name: "transfer-encoding")
+        headers.remove(name: "content-length")
+        headers.remove(name: "transfer-encoding")
+        let bodyLength = pending.body?.readableBytes ?? 0
+        if bodyLength > 0 || hadBodyFraming {
+            headers.add(name: "content-length", value: String(bodyLength))
+        }
         let requestHead = HTTPRequestHead(
             version: .http1_1,
             method: pending.head.method,
             uri: pending.target.path,
             headers: headers
         )
+
+        let tls: NIOSSLContext?
+        if pending.target.scheme == .https {
+            do {
+                tls = try server.upstreamTLSContext()
+            } catch {
+                upstreamFailed("TLS setup failed: \(error)")
+                return
+            }
+        } else {
+            tls = nil
+        }
+        let host = pending.target.host
+        let serverName = Self.isIPAddress(host) ? nil : host
 
         let owner = NIOLoopBound(self, eventLoop: context.eventLoop)
         let body = pending.body
@@ -313,13 +603,15 @@ extension ProxyConnectionHandler {
             .connectTimeout(.seconds(15))
             .channelInitializer { channel in
                 channel.eventLoop.makeCompletedFuture {
-                    try channel.pipeline.syncOperations.addHTTPClientHandlers()
-                    try channel.pipeline.syncOperations.addHandler(
-                        UpstreamHTTPHandler(owner: owner, head: requestHead, body: body)
-                    )
+                    let sync = channel.pipeline.syncOperations
+                    if let tls {
+                        try sync.addHandler(try NIOSSLClientHandler(context: tls, serverHostname: serverName))
+                    }
+                    try sync.addHTTPClientHandlers()
+                    try sync.addHandler(UpstreamHTTPHandler(owner: owner, head: requestHead, body: body))
                 }
             }
-            .connect(host: pending.target.host, port: pending.target.port)
+            .connect(host: host, port: pending.target.port)
             .whenComplete { result in
                 let handler = owner.value
                 switch result {
@@ -330,9 +622,15 @@ extension ProxyConnectionHandler {
                         channel.close(promise: nil)
                     }
                 case .failure(let error):
-                    handler.upstreamFailed("Could not connect to \(pending.target.host):\(pending.target.port): \(error)")
+                    handler.upstreamFailed("Could not connect to \(host):\(pending.target.port): \(error)")
                 }
             }
+    }
+
+    static func isIPAddress(_ host: String) -> Bool {
+        var v4 = in_addr()
+        var v6 = in6_addr()
+        return inet_pton(AF_INET, host, &v4) == 1 || inet_pton(AF_INET6, host, &v6) == 1
     }
 
     /// Whether the client can take more response bytes right now.
@@ -346,58 +644,54 @@ extension ProxyConnectionHandler {
 
     fileprivate func upstreamPart(_ part: HTTPClientResponsePart) {
         guard case .forwarding(var pending) = state, let context else { return }
+        let holdForHooks = !pending.responseHooks.isEmpty
         switch part {
         case .head(let head):
             // Informational responses (100 Continue) are not forwarded: the full body was already sent.
             if (100..<200).contains(head.status.code) { return }
             pending.exchange.statusCode = Int(head.status.code)
             pending.exchange.responseHeaders = head.headers.map { Header(name: $0.name, value: $0.value) }
+            if holdForHooks {
+                pending.bufferedHead = head
+                state = .forwarding(pending)
+                return
+            }
             let clientHead = clientResponseHead(for: head, pending: &pending)
             // Flush now: SSE and long-poll origins send headers and then wait.
             context.writeAndFlush(wrapOutboundOut(.head(clientHead)), promise: nil)
             responseHeadSent = true
             state = .forwarding(pending)
 
-        case .body(let buffer):
+        case .body(var buffer):
             pending.exchange.responseBody.append(buffer.readableBytesView)
             pending.exchange.bytesDown += buffer.readableBytes
+            if holdForHooks {
+                if pending.bufferedBody == nil {
+                    pending.bufferedBody = buffer
+                } else {
+                    pending.bufferedBody!.writeBuffer(&buffer)
+                }
+                state = .forwarding(pending)
+                if pending.bufferedBody!.readableBytes > Self.maxBufferedResponseBody {
+                    upstreamFailed("The response is too large for rule scripts (over \(Self.maxBufferedResponseBody / 1024 / 1024) MB)")
+                }
+                return
+            }
             state = .forwarding(pending)
             if !pending.suppressResponseBody {
                 context.writeAndFlush(wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
             }
 
         case .end:
-            pending.exchange.state = .completed
-            finish(pending.exchange)
             upstream?.close(promise: nil)
             upstream = nil
-            upstreamWaitingForClient = false
-            responseHeadSent = false
-            state = .idle
-            let keepAlive = pending.keepAlive
-            let channel = context.channel
-            context.writeAndFlush(wrapOutboundOut(.end(nil))).whenComplete { _ in
-                if !keepAlive { channel.close(promise: nil) }
-            }
-            guard keepAlive else {
-                state = .closed
+            if holdForHooks, let head = pending.bufferedHead {
+                runResponseHooks(pending, head: head, context: context)
                 return
             }
-            let queued = queuedParts
-            queuedParts = []
-            for (index, part) in queued.enumerated() {
-                if case .forwarding = state {
-                    queuedParts.append(contentsOf: queued[index...])
-                    break
-                }
-                handle(part, context: context)
-            }
-            if pendingRead {
-                if case .forwarding = state {} else {
-                    pendingRead = false
-                    context.read()
-                }
-            }
+            pending.exchange.state = .completed
+            finish(pending.exchange)
+            completeResponse(keepAlive: pending.keepAlive, context: context)
         }
     }
 
@@ -507,7 +801,7 @@ private final class UpstreamHTTPHandler: ChannelInboundHandler {
     }
 }
 
-// MARK: - CONNECT tunnel
+// MARK: - CONNECT
 
 extension ProxyConnectionHandler {
     private func startTunnel(_ head: HTTPRequestHead, context: ChannelHandlerContext) {
@@ -519,16 +813,87 @@ extension ProxyConnectionHandler {
             respondError(.loopDetected, message: "Refusing to tunnel to Sniffer itself.", context: context)
             return
         }
+        if let authority = server.decodingAuthority(for: target.host),
+           let tlsContext = try? authority.serverContext(for: target.host) {
+            startDecoding(target, tlsContext: tlsContext, context: context)
+        } else {
+            startBlindTunnel(target, head: head, context: context)
+        }
+    }
+
+    /// Terminates the client's TLS here and serves the requests inside with a fresh handler.
+    private func startDecoding(_ target: ProxyTarget, tlsContext: NIOSSLContext, context: ChannelHandlerContext) {
+        state = .tunnelReady
+        expectingConnectEnd = true
+        context.write(wrapOutboundOut(.head(HTTPResponseHead(version: .http1_1, status: .ok))), promise: nil)
+        context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
+
+        let origin = ProxyTarget(scheme: .https, host: target.host, port: target.port, path: "/")
+        do {
+            let pipeline = context.pipeline.syncOperations
+            _ = pipeline.removeHandler(name: Name.encoder)
+            try pipeline.addHandlers(
+                [
+                    NIOSSLServerHandler(context: tlsContext),
+                    Self.makeEncoder(),
+                    ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .dropBytes)),
+                    ProxyConnectionHandler(server: server, tlsOrigin: origin, client: client),
+                ],
+                position: .after(self)
+            )
+            // The decoder is mid-message: it still emits the CONNECT's `.end` (swallowed here), then forwards
+            // bytes it already read (the ClientHello). Leave only after it is gone, so none of that reaches TLS
+            // as an HTTP part; handlerRemoved passes the bytes on and the read-complete makes TLS process them.
+            let channel = context.channel
+            let bound = NIOLoopBound(context, eventLoop: context.eventLoop)
+            pipeline.removeHandler(name: Name.decoder).whenSuccess {
+                let context = bound.value
+                context.pipeline.syncOperations.removeHandler(context: context).whenSuccess {
+                    channel.pipeline.fireChannelReadComplete()
+                }
+            }
+        } catch {
+            close(context, reason: "TLS setup failed: \(error)")
+        }
+    }
+
+    private func recordTLSFailure(_ reason: String) {
+        guard let origin = tlsOrigin, !tlsFailureRecorded else { return }
+        tlsFailureRecorded = true
         var exchange = Exchange(
             id: server.nextID(),
             kind: .tunnel,
             startedAt: Date(),
             method: "CONNECT",
-            url: target.port == 443 ? "https://\(target.hostHeader)" : "https://\(target.host):\(target.port)",
+            url: "https://\(origin.hostHeader)",
+            host: origin.host,
+            port: origin.port
+        )
+        exchange.client = client
+        exchange.state = .failed(reason)
+        finish(exchange)
+    }
+
+    static func describeHandshakeFailure(_ error: Error) -> String {
+        let text = String(describing: error).uppercased()
+        if text.contains("UNKNOWN_CA") || text.contains("CERTIFICATE_UNKNOWN") || text.contains("BAD_CERTIFICATE") {
+            return "The client rejected Sniffer's certificate: it doesn't trust the Sniffer root CA, or the app pins its certificates."
+        }
+        return "TLS handshake with the client failed: \(error)"
+    }
+
+    private func startBlindTunnel(_ target: ProxyTarget, head: HTTPRequestHead, context: ChannelHandlerContext) {
+        var exchange = Exchange(
+            id: server.nextID(),
+            kind: .tunnel,
+            startedAt: Date(),
+            method: "CONNECT",
+            url: target.port == 443 ? "https://\(target.host)" : "https://\(target.host):\(target.port)",
             host: target.host,
             port: target.port
         )
         exchange.requestHeaders = head.headers.map { Header(name: $0.name, value: $0.value) }
+        exchange.client = client
         state = .connecting(exchange)
         server.emit(exchange)
         let started = exchange

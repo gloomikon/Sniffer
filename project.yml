@@ -26,9 +26,23 @@ targets:
     platform: macOS
     sources:
       - path: Sniffer
+      - path: Shared
+      # launchd job of the root helper, next to its binary (the installer embeds the same content).
+      - path: SnifferHelper/com.gloomikon.sniffer.helper.plist
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Library/LaunchServices
     dependencies:
       - package: SnifferCore
         product: SnifferCore
+      # Root helper binary, installed from the bundle into /Library/PrivilegedHelperTools by HelperInstaller.
+      - target: SnifferHelper
+        embed: true
+        codeSign: false
+        copy:
+          destination: wrapper
+          subpath: Contents/Library/LaunchServices
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.gloomikon.sniffer
@@ -52,11 +66,37 @@ targets:
           INFOPLIST_KEY_CFBundleDisplayName: Sniffer Debug
           PRODUCT_NAME: Sniffer Debug
           PRODUCT_MODULE_NAME: Sniffer
+  SnifferHelper:
+    # Root launch daemon that switches the system proxy and always restores it. Ad-hoc signed like the app.
+    type: tool
+    platform: macOS
+    sources:
+      - path: SnifferHelper
+        excludes:
+          - "*.plist"
+      - path: Shared
+    settings:
+      base:
+        PRODUCT_NAME: com.gloomikon.sniffer.helper
+        PRODUCT_BUNDLE_IDENTIFIER: com.gloomikon.sniffer.helper
+        # Embedded Info.plist gives the signature the identifier com.gloomikon.sniffer.helper (codesign would
+        # otherwise read ".helper" as a file extension and sign it as com.gloomikon.sniffer).
+        GENERATE_INFOPLIST_FILE: YES
+        CREATE_INFOPLIST_SECTION_IN_BINARY: YES
+        # XPC callbacks arrive on arbitrary queues; the helper serializes on its own queue instead of the main actor.
+        SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
+        SKIP_INSTALL: YES
+        # libbsm: audit_token_to_pid.
+        OTHER_LDFLAGS: "-lbsm"
+        ENABLE_HARDENED_RUNTIME: YES
+        OTHER_CODE_SIGN_FLAGS: "--options=runtime"
   SnifferTests:
     type: bundle.unit-test
     platform: macOS
     sources:
       - path: SnifferTests
+      # The helper's pure logic (no XPC, no SystemConfiguration writes) is compiled into the tests directly.
+      - path: SnifferHelper/Core
     dependencies:
       - target: Sniffer
     settings:

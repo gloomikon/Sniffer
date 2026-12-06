@@ -1,0 +1,48 @@
+import Foundation
+
+nonisolated protocol SavedStateStore: AnyObject {
+    func load() throws -> SavedProxyState?
+    func save(_ state: SavedProxyState) throws
+    func delete() throws
+}
+
+/// Saved settings as a binary plist. The file is written with mode 0600 and its directory with 0755;
+/// in the helper both are owned by root:wheel because the helper runs as root.
+nonisolated final class SavedStateFileStore: SavedStateStore {
+    let url: URL
+
+    init(url: URL) {
+        self.url = url
+    }
+
+    func load() throws -> SavedProxyState? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        let data = try Data(contentsOf: url)
+        return try PropertyListDecoder().decode(SavedProxyState.self, from: data)
+    }
+
+    func save(_ state: SavedProxyState) throws {
+        let directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755]
+        )
+        let encoder = PropertyListEncoder()
+        encoder.outputFormat = .binary
+        let data = try encoder.encode(state)
+        // Write a 0600 temp file in the same directory, then rename over the target: never a readable window.
+        let temp = directory.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString)")
+        guard FileManager.default.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: temp.path])
+        }
+        if rename(temp.path, url.path) != 0 {
+            let code = errno
+            try? FileManager.default.removeItem(at: temp)
+            throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+        }
+    }
+
+    func delete() throws {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        try FileManager.default.removeItem(at: url)
+    }
+}
