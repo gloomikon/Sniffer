@@ -47,6 +47,26 @@ enum RuleDrafts {
         return (rule, decodedText(exchange.responseBody, headers: exchange.responseHeaders) ?? "")
     }
 
+    /// A new rule of `kind` with example values, for "New Rule" buttons.
+    static func blank(_ kind: RuleKind) -> (Rule, String?) {
+        var rule = Rule(name: "New \(kind.title)", kind: kind, pattern: "api.example.com/v1/*")
+        var content: String?
+        switch kind {
+        case .mapLocal:
+            rule.mapLocal = MapLocalConfig(status: 200, headers: [RuleHeader(name: "Content-Type", value: "application/json")])
+            content = "{\n  \"ok\": true\n}\n"
+        case .mapRemote:
+            rule.pattern = "api.example.com/*"
+            rule.mapRemote = MapRemoteConfig(destination: "http://localhost:3000")
+        case .block:
+            rule.pattern = "ads.example.com/*"
+            rule.block = BlockConfig()
+        case .script:
+            content = scriptTemplate
+        }
+        return (rule, content)
+    }
+
     static func script(from exchange: Exchange) -> (Rule, String) {
         let rule = Rule(
             name: name(for: exchange),
@@ -155,6 +175,26 @@ final class ExchangeActions {
         show("Stopped decoding \(host).")
     }
 
+    func isDecoding(app client: Client) -> Bool {
+        certificates.isDecoding(app: client)
+    }
+
+    func stopDecoding(app client: Client) {
+        certificates.stopDecoding(app: client)
+        show("SSL Proxying is off for \(client.listName). Hosts in the Include list are still decoded.")
+    }
+
+    /// The host is decoded, but not because of an exact entry in the Include list (an app, a wildcard or
+    /// "all domains"): excluding it is the way to stop.
+    func isDecodedWithoutExactEntry(_ host: String, client: Client?) -> Bool {
+        certificates.policy.shouldDecode(host: host, client: client) && !isDecodedByList(host)
+    }
+
+    func exclude(host: String) {
+        certificates.exclude(host: host)
+        show("\(host) is excluded from SSL Proxying. Repeat the request to connect without decoding.")
+    }
+
     /// Hosts this client talked to that aren't decoded yet (excluded ones skipped).
     func undecodedHosts(of client: String) -> [String] {
         let store = model.capture.store
@@ -200,6 +240,12 @@ final class ExchangeActions {
         create(rule, content: content)
     }
 
+    /// A new Map Local rule with example values, opened in the Rules window.
+    func createBlankMapLocal() {
+        let (rule, content) = RuleDrafts.blank(.mapLocal)
+        create(rule, content: content)
+    }
+
     private func create(_ rule: Rule, content: String?) {
         let rules = model.rules
         guard let folderID = rules.defaultFolderID(),
@@ -207,6 +253,9 @@ final class ExchangeActions {
             errorMessage = rules.failure ?? "Couldn't create the rule."
             return
         }
+        // A kind filter or search left in the Rules window could hide the new rule.
+        RulesNavigation.shared.kindFilter = nil
+        RulesNavigation.shared.searchText = ""
         router.selectedRuleID = created.id
         openWindow?(id: WindowID.rules)
     }

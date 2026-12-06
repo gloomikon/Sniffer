@@ -424,6 +424,10 @@ private struct TunnelResponse: View {
                     Button("Install Certificate…") { actions.openWindow?(id: WindowID.simulatorCertificates) }
                     if actions.isDecodedByList(exchange.host) {
                         Button("Disable SSL Proxying for \(exchange.host)") { actions.stopDecoding(host: exchange.host) }
+                    } else if !actions.isExcluded(exchange.host),
+                              actions.isDecodedWithoutExactEntry(exchange.host, client: exchange.client) {
+                        // Decoded through an app, a wildcard or "all domains": only excluding the host stops it.
+                        Button("Exclude \(exchange.host) from SSL Proxying") { actions.exclude(host: exchange.host) }
                     }
                 }
                 .padding(.bottom, 24)

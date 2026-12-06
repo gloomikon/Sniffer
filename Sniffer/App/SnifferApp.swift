@@ -23,7 +23,7 @@ struct SnifferApp: App {
         .commands {
             CaptureCommands(model: model)
             CertificateCommands(certificates: model.certificates)
-            ToolsCommands(model: model, router: appDelegate.router)
+            ToolsCommands(model: model)
             CommandGroup(replacing: .help) {
                 OpenWindowButton(title: "Welcome to Sniffer", id: WindowID.onboarding)
                 OpenWindowButton(title: "Scripting Help", id: WindowID.scriptingHelp)
@@ -53,7 +53,7 @@ struct SnifferApp: App {
         .defaultSize(width: 720, height: 460)
 
         Window("SSL Proxying List", id: WindowID.sslProxyingList) {
-            SSLProxyingListView(certificates: model.certificates)
+            SSLProxyingListView(certificates: model.certificates, traffic: model.capture.store)
         }
         .defaultSize(width: 640, height: 520)
 
@@ -75,7 +75,7 @@ struct SnifferApp: App {
     }
 }
 
-/// The Capture menu: system proxy, clear, and actions on the selected request.
+/// The Capture menu: clear, and actions on the selected request.
 private struct CaptureCommands: Commands {
     let model: AppModel
     @FocusedValue(\.selectedExchangeID) private var selectedID
@@ -87,10 +87,6 @@ private struct CaptureCommands: Commands {
 
     var body: some Commands {
         CommandMenu("Capture") {
-            Button(model.systemProxy.isOn ? "Turn Off System Proxy" : "Turn On System Proxy") {
-                Task { await model.toggleSystemProxy() }
-            }
-            .disabled(!model.capture.isListening || (model.systemProxy.state != .off && !model.systemProxy.isOn))
             Button("Clear Session") { model.capture.store.clear() }
                 .keyboardShortcut("k", modifiers: .command)
             Divider()
@@ -183,13 +179,14 @@ private struct CertificateCommands: Commands {
     }
 }
 
-/// The Tools menu: decode list and rules.
+/// The Tools menu: the macOS proxy override, decode list and rules.
 private struct ToolsCommands: Commands {
     let model: AppModel
-    let router: AppRouter
 
     var body: some Commands {
         CommandMenu("Tools") {
+            OverrideProxyMenuItem(model: model)
+            Divider()
             OpenWindowButton(title: "SSL Proxying List…", id: WindowID.sslProxyingList)
             Divider()
             RulesToolsMenuItems(model: model)
@@ -197,6 +194,32 @@ private struct ToolsCommands: Commands {
     }
 }
 
+/// "Override macOS Proxy" with a checkmark while the Mac's proxy points to Sniffer. Without the helper
+/// it opens the Welcome window, which installs it or says why it can't.
+private struct OverrideProxyMenuItem: View {
+    let model: AppModel
+    @Environment(\.openWindow) private var openWindow
+
+    private var proxy: SystemProxyController { model.systemProxy }
+
+    var body: some View {
+        Toggle("Override macOS Proxy", isOn: Binding(
+            get: { proxy.showsOn },
+            set: { _ in flip() }
+        ))
+        .disabled(!model.capture.isListening || proxy.pendingOn != nil || proxy.state == .checking || proxy.state == .working)
+    }
+
+    private func flip() {
+        switch proxy.state {
+        case .needsInstall:
+            openWindow(id: WindowID.onboarding)
+            NSApp.activate()
+        default:
+            Task { await model.toggleSystemProxy() }
+        }
+    }
+}
 
 private struct OpenWindowButton: View {
     let title: String

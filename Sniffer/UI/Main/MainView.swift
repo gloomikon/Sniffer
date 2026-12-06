@@ -92,12 +92,10 @@ struct MainView: View {
     private var toolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .navigation) {
             RecordButton(capture: model.capture)
-            Button {
-                openWindow(id: WindowID.rules)
-            } label: {
+            Button(action: newRule) {
                 Label("New Rule", systemImage: "square.and.pencil")
             }
-            .help("Open Rules: Map Local and Scripting (⇧⌘R)")
+            .help("New Map Local rule: from the selected response, or a blank one")
             Button {
                 model.capture.store.clear()
             } label: {
@@ -121,6 +119,16 @@ struct MainView: View {
                 Label("Settings", systemImage: "gearshape")
             }
             .help("Settings (⌘,)")
+        }
+    }
+
+    /// A Map Local rule from the selected response when there is one, else a blank Map Local rule.
+    private func newRule() {
+        if let selection, let exchange = model.capture.store.exchange(id: selection),
+           exchange.kind == .http, exchange.statusCode != nil {
+            actions.createMapLocal(from: exchange)
+        } else {
+            actions.createBlankMapLocal()
         }
     }
 
@@ -161,7 +169,7 @@ private struct TrafficTable: View {
         )
         .overlay {
             if list.total == 0 {
-                EmptyTrafficHint(capture: model.capture)
+                EmptyTrafficHint(model: model)
             } else if list.rows.isEmpty {
                 VStack(spacing: 6) {
                     Text("No matching requests")
@@ -389,18 +397,23 @@ private struct BottomBar: View {
                 .toggleStyle(.button)
                 .help("Select each new request as it arrives")
             Spacer(minLength: 8)
+            // Gets only the room the buttons and badges leave, and disappears when it doesn't fit.
+            ViewThatFits(in: .horizontal) {
+                Text(selectedText)
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                Color.clear.frame(width: 0, height: 0)
+            }
+            .layoutPriority(-1)
+            Spacer(minLength: 8)
             badges
         }
         .labelStyle(.titleAndIcon)
         .controlSize(.small)
         .padding(.horizontal, 8)
         .frame(height: 32)
-        .overlay {
-            Text(selectedText)
-                .font(.system(size: 12).monospacedDigit())
-                .foregroundStyle(.secondary)
-                .allowsHitTesting(false)
-        }
     }
 
     private var selectedText: String {
@@ -414,15 +427,19 @@ private struct BottomBar: View {
         let kinds = activeRuleKinds
         HStack(spacing: 4) {
             if kinds.contains(.mapLocal) { FeatureBadge(text: "Map Local") }
+            if kinds.contains(.mapRemote) { FeatureBadge(text: "Map Remote") }
+            if kinds.contains(.block) { FeatureBadge(text: "Block List") }
             if kinds.contains(.script) { FeatureBadge(text: "Scripting") }
             if model.systemProxy.isOn { FeatureBadge(text: "Proxy Overridden") }
         }
+        .fixedSize()
     }
 
+    /// Kinds of rules that run now (imported rules waiting for review don't).
     private var activeRuleKinds: Set<RuleKind> {
         var kinds = Set<RuleKind>()
         for folder in model.rules.folders where folder.enabled {
-            for rule in folder.rules where rule.enabled { kinds.insert(rule.kind) }
+            for rule in folder.rules where rule.enabled && !rule.needsReview { kinds.insert(rule.kind) }
         }
         return kinds
     }
@@ -442,7 +459,11 @@ private struct FeatureBadge: View {
 
 /// Shown in the empty table before any traffic arrives: how to get some.
 private struct EmptyTrafficHint: View {
-    let capture: CaptureController
+    let model: AppModel
+    @Environment(\.openWindow) private var openWindow
+
+    private var capture: CaptureController { model.capture }
+    private var proxy: SystemProxyController { model.systemProxy }
 
     var body: some View {
         VStack(spacing: 6) {
@@ -451,7 +472,16 @@ private struct EmptyTrafficHint: View {
                 .foregroundStyle(.secondary)
             switch capture.status {
             case .listening(let port):
-                Text("Turn on the system proxy in the toolbar, or point a client at Sniffer:")
+                HStack(spacing: 8) {
+                    if !proxy.showsOn {
+                        Button("Override macOS Proxy", action: overrideProxy)
+                            .disabled(proxy.pendingOn != nil || proxy.state == .checking || proxy.state == .working)
+                    }
+                    Button("Install Certificate on Simulators…") { openWindow(id: WindowID.simulatorCertificates) }
+                }
+                .controlSize(.small)
+                .padding(.vertical, 4)
+                Text("Or point a client at Sniffer:")
                     .font(.callout)
                     .foregroundStyle(.tertiary)
                 Text("curl -x http://127.0.0.1:\(String(port)) http://example.com")
@@ -465,5 +495,16 @@ private struct EmptyTrafficHint: View {
             }
         }
         .padding(20)
+    }
+
+    /// No helper yet: the Welcome window explains and installs it.
+    private func overrideProxy() {
+        switch proxy.state {
+        case .needsInstall:
+            openWindow(id: WindowID.onboarding)
+            NSApp.activate()
+        default:
+            Task { await model.toggleSystemProxy() }
+        }
     }
 }

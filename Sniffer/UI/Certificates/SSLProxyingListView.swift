@@ -5,9 +5,13 @@ import SwiftUI
 /// minus the Exclude list (services that pin their certificates).
 struct SSLProxyingListView: View {
     let certificates: CertificateController
+    /// Captured traffic, to show app names next to bundle IDs and paths.
+    let traffic: TrafficStore
 
     private enum Tab: Hashable { case include, exclude }
     @State private var tab = Tab.include
+    /// `Client.decodeKey` → app name, for listed apps seen in the captured traffic.
+    @State private var appNames: [String: String] = [:]
 
     var body: some View {
         @Bindable var certificates = certificates
@@ -48,11 +52,13 @@ struct SSLProxyingListView: View {
                     PatternList(
                         title: "Apps",
                         items: $certificates.policy.apps,
-                        prompt: "App name or bundle ID",
+                        prompt: "Bundle ID or executable path",
                         empty: "No apps. Every host an app in this list talks to is decoded.",
-                        normalize: { $0 }
+                        normalize: { $0 },
+                        detail: { appNames[$0] }
                     )
                     .frame(minWidth: 220)
+                    .task(id: certificates.policy.apps) { appNames = knownAppNames(for: certificates.policy.apps) }
                 }
                 .disabled(certificates.policy.decodeAll)
                 .opacity(certificates.policy.decodeAll ? 0.5 : 1)
@@ -74,6 +80,18 @@ struct SSLProxyingListView: View {
         }
         .frame(minWidth: 560, minHeight: 420)
     }
+
+    /// Names of the listed apps found in the captured traffic, newest capture first.
+    private func knownAppNames(for keys: [String]) -> [String: String] {
+        var wanted = Set(keys)
+        var names: [String: String] = [:]
+        for exchange in traffic.exchanges.reversed() where !wanted.isEmpty {
+            guard let client = exchange.client, wanted.contains(client.decodeKey) else { continue }
+            names[client.decodeKey] = client.appName
+            wanted.remove(client.decodeKey)
+        }
+        return names
+    }
 }
 
 /// An editable list of patterns: a table with − buttons, and an add field below.
@@ -83,6 +101,8 @@ private struct PatternList: View {
     let prompt: String
     let empty: String
     let normalize: (String) -> String
+    /// Secondary text after an item, e.g. the app name for a bundle ID.
+    var detail: (String) -> String? = { _ in nil }
     @State private var newItem = ""
     @State private var selection: String?
 
@@ -96,11 +116,19 @@ private struct PatternList: View {
                 .padding(.bottom, 6)
             List(selection: $selection) {
                 ForEach(items, id: \.self) { item in
-                    Text(item)
-                        .font(.body.monospaced())
-                        .contextMenu {
-                            Button("Remove") { remove(item) }
+                    HStack(spacing: 6) {
+                        Text(item)
+                            .font(.body.monospaced())
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        if let detail = detail(item), detail != item {
+                            Text(detail).foregroundStyle(.secondary).lineLimit(1)
                         }
+                    }
+                    .help(item)
+                    .contextMenu {
+                        Button("Remove") { remove(item) }
+                    }
                 }
             }
             .overlay {

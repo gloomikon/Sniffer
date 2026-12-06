@@ -506,7 +506,11 @@ struct SidebarOutline: NSViewRepresentable {
             switch node.kind {
             case .app(let name):
                 if let client = node.client {
-                    menu.addItem(ClosureMenuItem("Enable SSL Proxying for All Domains of \(client.listName)") { actions.decode(app: client) })
+                    if actions.isDecoding(app: client) {
+                        menu.addItem(ClosureMenuItem("Disable SSL Proxying for All Domains of \(client.listName)") { actions.stopDecoding(app: client) })
+                    } else {
+                        menu.addItem(ClosureMenuItem("Enable SSL Proxying for All Domains of \(client.listName)") { actions.decode(app: client) })
+                    }
                 } else if let name {
                     menu.addItem(ClosureMenuItem("Enable SSL Proxying for Seen Domains of \(name)",
                                                  enabled: !actions.undecodedHosts(of: name).isEmpty) { actions.decodeAll(from: name) })

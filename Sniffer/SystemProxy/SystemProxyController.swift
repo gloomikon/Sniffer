@@ -39,8 +39,6 @@ final class SystemProxyController {
     /// What a switch should show: the requested value while it is being applied.
     var showsOn: Bool { pendingOn ?? isOn }
 
-    var isBusy: Bool { pendingOn != nil || state == .working || state == .checking }
-
     func refresh() async {
         if await client.needsInstall() {
             state = .needsInstall

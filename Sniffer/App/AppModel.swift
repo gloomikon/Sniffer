@@ -43,7 +43,7 @@ final class AppModel {
         await certificate
     }
 
-    /// "Automatically override system proxy" (turned on by finishing onboarding): point the Mac at Sniffer once
+    /// "Override macOS Proxy when Sniffer starts" (turned on by finishing onboarding): point the Mac at Sniffer once
     /// the listener is up. Never installs the helper by itself; quitting restores the previous settings.
     private func overrideSystemProxyIfOptedIn() async {
         guard settings.autoOverrideSystemProxy, let port = capture.port else { return }
@@ -83,7 +83,9 @@ final class AppModel {
         if wasOn, let listening = capture.port { await systemProxy.enable(port: listening) }
     }
 
+    /// Flips the system proxy. Ignored while a flip is still being applied, so two quick clicks can't race.
     func toggleSystemProxy() async {
+        guard systemProxy.pendingOn == nil else { return }
         if systemProxy.isOn {
             await systemProxy.disable()
         } else if let port = capture.port {

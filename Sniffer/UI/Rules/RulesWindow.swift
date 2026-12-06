@@ -426,21 +426,7 @@ struct RulesWindow: View {
             ?? router.selectedRuleID.flatMap { rules.folder(ofRule: $0)?.id }
             ?? rules.defaultFolderID()
         guard let folderID else { return }
-        var rule = Rule(name: "New \(kind.title)", kind: kind, pattern: "api.example.com/v1/*")
-        var content: String?
-        switch kind {
-        case .mapLocal:
-            rule.mapLocal = MapLocalConfig(status: 200, headers: [RuleHeader(name: "Content-Type", value: "application/json")])
-            content = "{\n  \"ok\": true\n}\n"
-        case .mapRemote:
-            rule.pattern = "api.example.com/*"
-            rule.mapRemote = MapRemoteConfig(destination: "http://localhost:3000")
-        case .block:
-            rule.pattern = "ads.example.com/*"
-            rule.block = BlockConfig()
-        case .script:
-            content = RuleDrafts.scriptTemplate
-        }
+        let (rule, content) = RuleDrafts.blank(kind)
         if let created = rules.createRule(rule, inFolder: folderID, content: content) {
             if let filter = nav.kindFilter, filter != kind { nav.kindFilter = kind }
             router.selectedRuleID = created.id
