@@ -1,61 +1,114 @@
 import SnifferCore
 import SwiftUI
 
-/// Bottom half of the main window: summary bar, then request | response.
+/// Bottom half of the main window: a summary line (method, status, URL), then Request | Response.
 struct ExchangeDetailView: View {
+    let exchange: Exchange
+    let actions: ExchangeActions
+    @AppStorage("detailSplit") private var split = 0.5
+
+    var body: some View {
+        VStack(spacing: 0) {
+            DetailHeader(exchange: exchange, actions: actions)
+            Divider()
+            ResizableSplit(axis: .horizontal, fraction: $split, minFirst: 260, minSecond: 260) {
+                MessagePane(side: .request, exchange: exchange, actions: actions)
+            } second: {
+                MessagePane(side: .response, exchange: exchange, actions: actions)
+            }
+        }
+    }
+}
+
+/// `CONNECT` `200 OK` https://host/path, then rule badges and a menu with the request actions.
+private struct DetailHeader: View {
     let exchange: Exchange
     let actions: ExchangeActions
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            HSplitView {
-                MessagePane(side: .request, exchange: exchange, actions: actions)
-                    .frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
-                MessagePane(side: .response, exchange: exchange, actions: actions)
-                    .frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
-            }
-        }
-    }
-
-    private var header: some View {
-        HStack(spacing: 8) {
-            Text(exchange.method)
-                .font(.callout.monospaced().weight(.semibold))
-                .foregroundStyle(Color(nsColor: ExchangeTableView.Coordinator.methodColor(exchange.method)))
-            Text(ExchangeFormatting.status(exchange))
-                .font(.callout.monospacedDigit().weight(.semibold))
-                .foregroundStyle(Color(nsColor: ExchangeTableView.Coordinator.statusColor(exchange)))
-            Text(exchange.url)
-                .font(.callout.monospaced())
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
-                .help(exchange.url)
-            if let client = exchange.client?.displayName {
-                Text(client)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
+        HStack(spacing: 6) {
+            Pill(text: exchange.method, tone: .neutral)
+            let (status, tone) = statusPill
+            Pill(text: status, tone: tone)
+            URLText(url: exchange.url)
+                .padding(.leading, 4)
             ForEach(exchange.appliedRules, id: \.self) { Badge(text: $0, color: .purple) }
             Spacer(minLength: 8)
-            Button("Copy URL") { actions.copyURL(exchange) }
-            Button("Copy as cURL") { actions.copyCurl(exchange) }
-                .disabled(exchange.kind != .http)
-                .help("Copy as cURL (⇧⌘C)")
-            Menu("New Rule") {
+            Menu {
+                Button("Copy URL") { actions.copyURL(exchange) }
+                Button("Copy as cURL") { actions.copyCurl(exchange) }
+                    .disabled(exchange.kind != .http)
+                Divider()
                 Button("Map Local from This Response…") { actions.createMapLocal(from: exchange) }
                     .disabled(exchange.kind != .http || exchange.statusCode == nil)
                 Button("Script from This Request…") { actions.createScript(from: exchange) }
                     .disabled(exchange.kind != .http)
+            } label: {
+                Image(systemName: "ellipsis.circle")
             }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
             .fixedSize()
+            .help("Copy as cURL, Map Local, Script")
+            .accessibilityLabel("Request actions")
         }
-        .controlSize(.small)
         .padding(.horizontal, 10)
-        .padding(.vertical, 6)
+        .frame(height: 34)
+    }
+
+    /// "200 OK", "Active", "Failed": tunnels show 200 once the server answered CONNECT.
+    private var statusPill: (String, BadgeCell.Tone) {
+        let (text, tone) = ExchangeTableView.Coordinator.statusBadge(exchange)
+        if let code = Int(text) {
+            let reason = code == 200 ? "OK" : HTTPURLResponse.localizedString(forStatusCode: code).capitalized
+            return ("\(code) \(reason)", tone)
+        }
+        return (text, tone)
+    }
+}
+
+/// A capsule like the table badges, a little larger.
+struct Pill: View {
+    let text: String
+    let tone: BadgeCell.Tone
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .lineLimit(1)
+            .foregroundStyle(Color(nsColor: tone.foreground))
+            .padding(.horizontal, 9)
+            .frame(height: 20)
+            .background(Color(nsColor: tone.background), in: .capsule)
+            .overlay(Capsule().strokeBorder(Color(nsColor: tone.foreground).opacity(0.25)))
+    }
+}
+
+/// `https://` grey, host in the accent color, path in the normal color.
+private struct URLText: View {
+    let url: String
+
+    var body: some View {
+        Text(attributed)
+            .font(.system(size: 13, design: .monospaced))
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .textSelection(.enabled)
+            .help(url)
+    }
+
+    private var attributed: AttributedString {
+        guard let schemeEnd = url.range(of: "://") else { return AttributedString(url) }
+        let scheme = String(url[..<schemeEnd.upperBound])
+        let rest = url[schemeEnd.upperBound...]
+        let hostEnd = rest.firstIndex(where: { $0 == "/" || $0 == "?" }) ?? rest.endIndex
+        var result = AttributedString(scheme)
+        result.foregroundColor = .secondary
+        var host = AttributedString(String(rest[..<hostEnd]))
+        host.foregroundColor = .accentColor
+        result += host
+        result += AttributedString(String(rest[hostEnd...]))
+        return result
     }
 }
 
@@ -64,7 +117,9 @@ enum MessageSide: String {
 }
 
 private enum MessageTab: String, CaseIterable, Identifiable {
-    case headers = "Headers"
+    case header = "Header"
+    case query = "Query"
+    case cookies = "Cookies"
     case body = "Body"
     case raw = "Raw"
     var id: Self { self }
@@ -81,25 +136,45 @@ private struct MessagePane: View {
         self.side = side
         self.exchange = exchange
         self.actions = actions
-        _tab = AppStorage(wrappedValue: side == .request ? .headers : .body, "detailTab.\(side.rawValue)")
+        _tab = AppStorage(wrappedValue: side == .request ? .header : .body, "detailTab.v2.\(side.rawValue)")
     }
 
     private var headers: [Header] { side == .request ? exchange.requestHeaders : exchange.responseHeaders }
     private var messageBody: SnifferCore.Body { side == .request ? exchange.requestBody : exchange.responseBody }
 
+    /// The response of an encrypted tunnel (or of a request still waiting) has nothing to tab through.
+    private var showsTabs: Bool {
+        side == .request || (exchange.kind == .http && exchange.statusCode != nil)
+    }
+
+    private var tabs: [MessageTab] {
+        var tabs: [MessageTab] = [.header]
+        if side == .request { tabs.append(.query) }
+        if !cookies.isEmpty { tabs.append(.cookies) }
+        tabs += [.body, .raw]
+        return tabs
+    }
+
+    private var current: MessageTab { tabs.contains(tab) ? tab : .header }
+
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 8) {
+            HStack(spacing: 12) {
                 Text(side == .request ? "Request" : "Response")
-                    .font(.headline)
+                    .font(.system(size: 13, weight: .semibold))
+                if showsTabs {
+                    HStack(spacing: 10) {
+                        ForEach(tabs) { item in
+                            Button(item.rawValue) { tab = item }
+                                .buttonStyle(.plain)
+                                .font(.system(size: 13))
+                                .foregroundStyle(item == current ? Color.accentColor : Color.secondary)
+                                .accessibilityAddTraits(item == current ? .isSelected : [])
+                        }
+                    }
+                }
                 Spacer()
                 if showsTabs {
-                    Picker("View", selection: $tab) {
-                        ForEach(MessageTab.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .fixedSize()
                     Button {
                         if let text = RuleDrafts.decodedText(messageBody, headers: headers) { Pasteboard.copy(text) }
                     } label: {
@@ -111,42 +186,35 @@ private struct MessagePane: View {
                     .accessibilityLabel("Copy \(side.rawValue) body")
                 }
             }
-            .controlSize(.small)
             .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .frame(height: 32)
             Divider()
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    private var showsTabs: Bool {
-        exchange.kind == .http && (side == .request || exchange.statusCode != nil)
-    }
-
     @ViewBuilder
     private var content: some View {
-        if exchange.kind == .tunnel {
-            if side == .request {
-                TunnelInfo(exchange: exchange)
-            } else {
-                TunnelState(exchange: exchange, actions: actions)
-            }
+        if side == .response, exchange.kind == .tunnel {
+            TunnelResponse(exchange: exchange, actions: actions)
+                .id(exchange.id)
         } else if side == .response, exchange.statusCode == nil {
             if case .failed(let reason) = exchange.state {
-                ContentUnavailableView {
-                    Label("Request failed", systemImage: "xmark.octagon")
-                } description: {
-                    Text(reason).textSelection(.enabled)
-                }
+                QuietMessage(title: "Request failed", detail: reason, symbol: "xmark.octagon")
             } else {
                 ProgressView("Waiting for the response…")
                     .controlSize(.small)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         } else {
-            switch tab {
-            case .headers:
-                HeadersView(side: side, exchange: exchange)
+            switch current {
+            case .header:
+                KeyValueTable(rows: headers.map { ($0.name, $0.value) }, empty: "No headers")
+            case .query:
+                KeyValueTable(rows: ExchangeFormatting.queryItems(exchange).map { ($0.name, $0.value ?? "") }, empty: "No query")
+            case .cookies:
+                KeyValueTable(rows: cookies, empty: "No cookies")
             case .body:
                 BodyView(message: messageBody, headers: headers, key: "\(exchange.id)-\(side.rawValue)")
             case .raw:
@@ -154,42 +222,6 @@ private struct MessagePane: View {
             }
         }
     }
-}
-
-// MARK: - Headers
-
-private struct HeadersView: View {
-    let side: MessageSide
-    let exchange: Exchange
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                if side == .request {
-                    section("Request line", rows: [("Method", exchange.method), ("URL", exchange.url)])
-                } else if let code = exchange.statusCode {
-                    section("Status", rows: [("Status", "\(code) \(HTTPURLResponse.localizedString(forStatusCode: code).capitalized)"),
-                                             ("Duration", ExchangeFormatting.duration(exchange))])
-                }
-                section("Headers", rows: headers.map { ($0.name, $0.value) }, empty: "No headers")
-                if side == .request {
-                    let query = ExchangeFormatting.queryItems(exchange)
-                    if !query.isEmpty {
-                        section("Query", rows: query.map { ($0.name, $0.value ?? "") })
-                    }
-                }
-                let cookies = self.cookies
-                if !cookies.isEmpty {
-                    section("Cookies", rows: cookies)
-                }
-            }
-            .padding(10)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .textSelection(.enabled)
-        }
-    }
-
-    private var headers: [Header] { side == .request ? exchange.requestHeaders : exchange.responseHeaders }
 
     private var cookies: [(String, String)] {
         if side == .request {
@@ -209,26 +241,83 @@ private struct HeadersView: View {
                         parts.count > 1 ? String(parts[1]) : "")
             }
     }
+}
 
-    private func section(_ title: String, rows: [(String, String)], empty: String? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .textCase(.uppercase)
-            if rows.isEmpty, let empty {
-                Text(empty).font(.callout).foregroundStyle(.tertiary)
+// MARK: - Key | Value
+
+/// Two columns, monospaced, like a header inspector: Key | Value.
+private struct KeyValueTable: View {
+    let rows: [(String, String)]
+    let empty: String
+    @AppStorage("keyColumnWidth") private var keyWidth = 220.0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 0) {
+                Text("Key").frame(width: keyWidth, alignment: .leading)
+                Divider().frame(height: 14)
+                Text("Value").padding(.leading, 8)
+                Spacer()
             }
-            Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 3) {
-                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
-                    GridRow {
-                        Text(row.0)
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .gridColumnAlignment(.trailing)
-                        HeaderValue(name: row.0, value: row.1)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            Divider()
+            if rows.isEmpty {
+                Text(empty)
+                    .font(.callout)
+                    .foregroundStyle(.tertiary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                            HStack(alignment: .firstTextBaseline, spacing: 0) {
+                                Text(row.0)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .frame(width: keyWidth, alignment: .leading)
+                                    .help(row.0)
+                                HeaderValue(name: row.0, value: row.1)
+                                    .padding(.leading, 9)
+                            }
+                            .font(.system(size: 12, design: .monospaced))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                        }
                     }
+                    .textSelection(.enabled)
                 }
+            }
+        }
+    }
+}
+
+/// A header value: six lines, then "Show All"; right-click to copy.
+private struct HeaderValue: View {
+    let name: String
+    let value: String
+    @State private var expanded = false
+
+    private var isLong: Bool { value.count > 400 || value.filter(\.isNewline).count > 5 }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(value)
+                .lineLimit(expanded ? nil : 6)
+            if isLong {
+                Button(expanded ? "Show Less" : "Show All") { expanded.toggle() }
+                    .buttonStyle(.link)
+                    .font(.caption)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contextMenu {
+            Button("Copy Value") { Pasteboard.copy(value) }
+            Button("Copy “\(name): …”") { Pasteboard.copy("\(name): \(value)") }
+            if isLong {
+                Button(expanded ? "Collapse" : "Expand") { expanded.toggle() }
             }
         }
     }
@@ -247,6 +336,11 @@ private struct RawView: View {
                 let exchange = exchange
                 let side = side
                 text = await Task.detached(priority: .userInitiated) {
+                    if exchange.kind == .tunnel {
+                        var lines = ["CONNECT \(exchange.host):\(exchange.port) HTTP/1.1"]
+                        lines += exchange.requestHeaders.map { "\($0.name): \($0.value)" }
+                        return lines.joined(separator: "\n")
+                    }
                     let head = side == .request ? ExchangeFormatting.rawRequestHead(exchange) : ExchangeFormatting.rawResponseHead(exchange)
                     let body = side == .request ? exchange.requestBody : exchange.responseBody
                     let headers = side == .request ? exchange.requestHeaders : exchange.responseHeaders
@@ -270,33 +364,39 @@ private struct RawView: View {
 
 // MARK: - Tunnels
 
-private struct TunnelInfo: View {
-    let exchange: Exchange
+/// A centered, quiet note (no big empty-state artwork).
+struct QuietMessage: View {
+    let title: String
+    var detail: String?
+    var symbol: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("CONNECT \(exchange.host):\(exchange.port)")
-                .font(.callout.monospaced())
-                .textSelection(.enabled)
-            Text("Sent \(BodyFormatter.format(exchange.bytesUp)), received \(BodyFormatter.format(exchange.bytesDown)) of encrypted data.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            if let client = exchange.client {
-                Text("Opened by \(client.displayName)")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                if let symbol { Image(systemName: symbol) }
+                Text(title)
             }
-            Spacer()
+            .font(.system(size: 15, weight: .medium))
+            .foregroundStyle(.secondary)
+            if let detail {
+                Text(detail)
+                    .font(.callout)
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+                    .textSelection(.enabled)
+            }
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
-private struct TunnelState: View {
+/// The response side of an encrypted tunnel: why there's nothing to show and how to decode it.
+private struct TunnelResponse: View {
     let exchange: Exchange
     let actions: ExchangeActions
-    @Environment(\.openWindow) private var openWindow
+    /// Set after "Enable all domains from …", so the hint shows even before the policy reflects it.
+    @State private var enabledApp = false
 
     private var failure: String? {
         if case .failed(let reason) = exchange.state { return reason }
@@ -309,88 +409,83 @@ private struct TunnelState: View {
         return lower.contains("tls") || lower.contains("certificate") || lower.contains("handshake")
     }
 
+    private var certificateReady: Bool { actions.certificates.status == .ready }
+
     var body: some View {
         if let failure, isTLSFailure {
-            ContentUnavailableView {
-                Label("HTTPS decoding failed", systemImage: "lock.trianglebadge.exclamationmark")
-            } description: {
-                VStack(spacing: 6) {
-                    Text(failure).textSelection(.enabled)
-                    Text("Install Sniffer's certificate in this simulator (or trust it on this Mac), then retry the request. Apps that pin their certificates can't be decoded; stop decoding this domain for them.")
-                        .foregroundStyle(.secondary)
-                }
-            } actions: {
+            QuietMessage(
+                title: "SSL Handshake Failed",
+                detail: failure + "\n\nInstall Sniffer's certificate on this simulator (or trust it on this Mac), then repeat the request. "
+                    + "Apps that pin their certificates can't be decoded: turn SSL Proxying off for this domain.",
+                symbol: "lock.trianglebadge.exclamationmark"
+            )
+            .overlay(alignment: .bottom) {
                 HStack {
-                    Button("Install Certificate…") { openWindow(id: WindowID.simulatorCertificates) }
+                    Button("Install Certificate…") { actions.openWindow?(id: WindowID.simulatorCertificates) }
                     if actions.isDecodedByList(exchange.host) {
-                        Button("Stop Decoding \(exchange.host)") { actions.stopDecoding(host: exchange.host) }
+                        Button("Disable SSL Proxying for \(exchange.host)") { actions.stopDecoding(host: exchange.host) }
                     }
                 }
+                .padding(.bottom, 24)
             }
         } else if let failure {
-            ContentUnavailableView {
-                Label("Connection failed", systemImage: "xmark.octagon")
-            } description: {
-                Text(failure).textSelection(.enabled)
-            }
-        } else if actions.certificates.policy.shouldDecode(exchange.host) {
-            ContentUnavailableView {
-                Label("Decoding is on", systemImage: "lock.open")
-            } description: {
-                Text("This connection was opened before decoding was turned on for \(exchange.host). Repeat the request in your app to see it decoded.")
-            }
+            QuietMessage(title: "Connection Failed", detail: failure, symbol: "xmark.octagon")
         } else {
-            ContentUnavailableView {
-                Label("Not decoded", systemImage: "lock")
-            } description: {
-                Text("HTTPS for \(exchange.host) passes through encrypted, so only the host and byte counts are known.")
-            } actions: {
-                if actions.canDecode(exchange.host) {
-                    HStack {
-                        Button("Decode HTTPS for \(exchange.host)") { actions.decode(host: exchange.host) }
-                            .buttonStyle(.borderedProminent)
-                        if let client = exchange.client?.displayName, actions.undecodedHosts(of: client).count > 1 {
-                            Button("Decode All HTTPS from \(client.components(separatedBy: " → ").last ?? client)") {
-                                actions.decodeAll(from: client)
-                            }
-                        }
+            VStack(spacing: 10) {
+                HStack(spacing: 8) {
+                    Image(systemName: "lock")
+                    Text("HTTPS Response")
+                }
+                .font(.system(size: 17, weight: .regular))
+                Text("This HTTPS response is encrypted.\nEnable SSL Proxying to see the content.")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.bottom, 6)
+                if isEnabled {
+                    Label {
+                        Text("SSL Proxying is on for \(exchange.host). New requests to it will be decoded; this connection was opened before and stays encrypted.")
+                            .multilineTextAlignment(.center)
+                    } icon: {
+                        Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
                     }
-                    .disabled(actions.certificates.status != .ready)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: 380)
+                } else if actions.isExcluded(exchange.host) {
+                    Text("\(exchange.host) is on the SSL Proxying exclude list: its apps pin their certificates.")
+                        .font(.callout)
+                        .foregroundStyle(.tertiary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 380)
                 } else {
-                    Text("\(exchange.host) is on the excluded list.")
-                        .foregroundStyle(.secondary)
+                    Button("Enable only this domain (⌥↩)") { actions.decode(host: exchange.host) }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.return, modifiers: .option)
+                        .disabled(!certificateReady)
+                    if let client = exchange.client {
+                        Text("or")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                        Button("Enable all domains from \u{201C}\(client.name)\u{201D}") {
+                            actions.decode(app: client)
+                            enabledApp = true
+                        }
+                        .disabled(!certificateReady)
+                    }
+                    if !certificateReady {
+                        Text("Sniffer's certificate is still loading.")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
                 }
             }
+            .padding(20)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
-}
 
-/// A header value: six lines, then "Show All"; right-click to copy.
-private struct HeaderValue: View {
-    let name: String
-    let value: String
-    @State private var expanded = false
-
-    private var isLong: Bool { value.count > 400 || value.filter(\.isNewline).count > 5 }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(value)
-                .font(.callout.monospaced())
-                .lineLimit(expanded ? nil : 6)
-            if isLong {
-                Button(expanded ? "Show Less" : "Show All") { expanded.toggle() }
-                    .buttonStyle(.link)
-                    .font(.caption)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contextMenu {
-            Button("Copy Value") { Pasteboard.copy(value) }
-            Button("Copy “\(name): …”") { Pasteboard.copy("\(name): \(value)") }
-            if isLong {
-                Button(expanded ? "Collapse" : "Expand") { expanded.toggle() }
-            }
-        }
+    private var isEnabled: Bool {
+        enabledApp || actions.certificates.policy.shouldDecode(exchange.host)
     }
 }

@@ -144,6 +144,12 @@ final class ExchangeActions {
         show("Decoding HTTPS for \(host). Repeat the request in your app to see it decoded.")
     }
 
+    /// SSL Proxying for every domain this app opens, now and later.
+    func decode(app client: Client) {
+        certificates.decode(app: client)
+        show("SSL Proxying is on for \(client.listName). Repeat the requests in the app to see them decoded.")
+    }
+
     func stopDecoding(host: String) {
         certificates.stopDecoding(host: host)
         show("Stopped decoding \(host).")
