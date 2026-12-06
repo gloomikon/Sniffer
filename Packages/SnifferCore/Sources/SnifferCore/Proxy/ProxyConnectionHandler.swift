@@ -5,11 +5,14 @@ import NIOPosix
 
 /// Handles one client connection to the proxy.
 ///
-/// Plain HTTP: reads the whole request, sends it upstream on a fresh connection, streams the response back
-/// and records both. One request at a time per connection: reading pauses until the response is done.
+/// Plain HTTP: reads the request, sends it upstream on a fresh connection, streams the response back
+/// (with back-pressure) and records both. One request at a time per connection; pipelined requests wait.
 ///
 /// CONNECT: opens a TCP connection to the target, answers `200`, then swaps the HTTP handlers for a byte glue.
 final class ProxyConnectionHandler {
+    /// Requests with a bigger body are refused with 413: the body is held in memory until sent.
+    static let maxForwardedRequestBody = 100 * 1024 * 1024
+
     private enum Name {
         static let encoder = "sniffer.http.encoder"
         static let decoder = "sniffer.http.decoder"
@@ -21,6 +24,8 @@ final class ProxyConnectionHandler {
         var body: ByteBuffer?
         var exchange: Exchange
         var keepAlive: Bool
+        /// HEAD, 204, 304: the response is sent without a body whatever its headers say.
+        var suppressResponseBody = false
     }
 
     private enum State {
@@ -28,7 +33,7 @@ final class ProxyConnectionHandler {
         case readingRequest(Pending)
         case forwarding(Pending)
         /// CONNECT received; waiting for the upstream TCP connection.
-        case connecting
+        case connecting(Exchange)
         /// Upstream connected; HTTP handlers are being swapped for the glue.
         case tunnelReady
         case closed
@@ -40,6 +45,8 @@ final class ProxyConnectionHandler {
     private var upstream: Channel?
     private var responseHeadSent = false
     private var pendingRead = false
+    /// The upstream channel stopped reading because the client could not take more bytes.
+    private var upstreamWaitingForClient = false
     /// Request parts that arrived while a response was still streaming.
     private var queuedParts: [HTTPServerRequestPart] = []
     /// Bytes that arrived after CONNECT but before the glue was in place.
@@ -50,8 +57,12 @@ final class ProxyConnectionHandler {
     }
 
     static func install(on channel: Channel, server: ProxyServer) throws {
+        // Framing is done by hand (see `clientResponseHead`): a standalone encoder can't know a response
+        // answers HEAD, and its automatic framing would add a chunked terminator to such a response.
+        var encoderConfiguration = HTTPResponseEncoder.Configuration()
+        encoderConfiguration.automaticallySetFramingHeaders = false
         let sync = channel.pipeline.syncOperations
-        try sync.addHandler(HTTPResponseEncoder(), name: Name.encoder)
+        try sync.addHandler(HTTPResponseEncoder(configuration: encoderConfiguration), name: Name.encoder)
         try sync.addHandler(
             ByteToMessageHandler(HTTPRequestDecoder(leftOverBytesStrategy: .forwardBytes)),
             name: Name.decoder
@@ -109,7 +120,7 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
         switch part {
         case .head(let head):
             guard case .idle = state else {
-                close(context, reason: "request arrived before the previous response finished")
+                close(context, reason: "Request arrived before the previous response finished")
                 return
             }
             if head.method == .CONNECT {
@@ -121,6 +132,10 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
         case .body(var buffer):
             guard case .readingRequest(var pending) = state else { return }
             pending.exchange.requestBody.append(buffer.readableBytesView)
+            if pending.exchange.requestBody.totalSize > Self.maxForwardedRequestBody {
+                respondError(.payloadTooLarge, message: "Sniffer forwards request bodies up to \(Self.maxForwardedRequestBody / 1024 / 1024) MB.", context: context)
+                return
+            }
             if pending.body == nil {
                 pending.body = buffer
             } else {
@@ -145,10 +160,24 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
         }
     }
 
+    func channelWritabilityChanged(context: ChannelHandlerContext) {
+        if context.channel.isWritable, upstreamWaitingForClient {
+            upstreamWaitingForClient = false
+            upstream?.read()
+        }
+        context.fireChannelWritabilityChanged()
+    }
+
     func channelInactive(context: ChannelHandlerContext) {
-        if case .forwarding(var pending) = state {
+        switch state {
+        case .forwarding(var pending):
             pending.exchange.state = .failed("Client closed the connection")
             finish(pending.exchange)
+        case .connecting(var exchange):
+            exchange.state = .failed("Client closed before the tunnel was established")
+            finish(exchange)
+        default:
+            break
         }
         state = .closed
         upstream?.close(promise: nil)
@@ -170,6 +199,10 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
             respondError(.badRequest, message: "Sniffer is a proxy: send requests with an absolute http:// URL.", context: context)
             return
         }
+        if isSelf(target) {
+            respondError(.loopDetected, message: "Refusing to proxy a request to Sniffer itself.", context: context)
+            return
+        }
         var exchange = Exchange(
             id: server.nextID(),
             kind: .http,
@@ -187,6 +220,18 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
             exchange: exchange,
             keepAlive: head.isKeepAlive
         ))
+
+        // The whole body is read before going upstream, so answer `Expect: 100-continue` ourselves
+        // instead of letting the client wait for its timeout.
+        if head.headers[canonicalForm: "expect"].contains(where: { $0.lowercased() == "100-continue" }) {
+            context.writeAndFlush(wrapOutboundOut(.head(HTTPResponseHead(version: head.version, status: .continue))), promise: nil)
+        }
+    }
+
+    /// True when the target is this proxy's own listener (a request loop).
+    private func isSelf(_ target: ProxyTarget) -> Bool {
+        guard let port = server.boundPort, target.port == port else { return false }
+        return ["127.0.0.1", "localhost", "::1", "0.0.0.0"].contains(target.host)
     }
 
     private func respondError(_ status: HTTPResponseStatus, message: String, context: ChannelHandlerContext) {
@@ -206,9 +251,15 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
     }
 
     private func close(_ context: ChannelHandlerContext, reason: String) {
-        if case .forwarding(var pending) = state {
+        switch state {
+        case .forwarding(var pending):
             pending.exchange.state = .failed(reason)
             finish(pending.exchange)
+        case .connecting(var exchange):
+            exchange.state = .failed(reason)
+            finish(exchange)
+        default:
+            break
         }
         state = .closed
         upstream?.close(promise: nil)
@@ -226,15 +277,27 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
 // MARK: - Plain HTTP upstream
 
 extension ProxyConnectionHandler {
+    /// Headers that only make sense for one connection (RFC 9110 §7.6.1). `upgrade` is dropped too:
+    /// protocol switches (WebSocket) are not supported yet, so the request goes on as plain HTTP.
+    private static let hopByHopHeaders = [
+        "connection", "keep-alive", "proxy-connection", "proxy-authorization", "proxy-authenticate",
+        "te", "trailer", "upgrade",
+    ]
+
+    private static func removeHopByHop(_ headers: inout HTTPHeaders) {
+        let listed = headers[canonicalForm: "connection"].map { $0.lowercased() }
+        for name in hopByHopHeaders + listed {
+            headers.remove(name: name)
+        }
+    }
+
     private func forward(_ pending: Pending, context: ChannelHandlerContext) {
         var headers = pending.head.headers
-        headers.remove(name: "proxy-connection")
-        headers.remove(name: "proxy-authorization")
-        headers.remove(name: "keep-alive")
+        Self.removeHopByHop(&headers)
+        headers.remove(name: "expect")
         headers.replaceOrAdd(name: "connection", value: "close")
-        if !headers.contains(name: "host") {
-            headers.add(name: "host", value: pending.target.hostHeader)
-        }
+        // RFC 9112 §3.2.2: a proxy replaces Host with the authority of the request target.
+        headers.replaceOrAdd(name: "host", value: pending.target.hostHeader)
         let requestHead = HTTPRequestHead(
             version: .http1_1,
             method: pending.head.method,
@@ -246,6 +309,7 @@ extension ProxyConnectionHandler {
         let body = pending.body
         ClientBootstrap(group: context.eventLoop)
             .channelOption(.socketOption(.tcp_nodelay), value: 1)
+            .channelOption(.autoRead, value: false)
             .connectTimeout(.seconds(15))
             .channelInitializer { channel in
                 channel.eventLoop.makeCompletedFuture {
@@ -271,6 +335,15 @@ extension ProxyConnectionHandler {
             }
     }
 
+    /// Whether the client can take more response bytes right now.
+    fileprivate var clientWritable: Bool {
+        context?.channel.isWritable ?? false
+    }
+
+    fileprivate func upstreamPausedForClient() {
+        upstreamWaitingForClient = true
+    }
+
     fileprivate func upstreamPart(_ part: HTTPClientResponsePart) {
         guard case .forwarding(var pending) = state, let context else { return }
         switch part {
@@ -279,7 +352,8 @@ extension ProxyConnectionHandler {
             if (100..<200).contains(head.status.code) { return }
             pending.exchange.statusCode = Int(head.status.code)
             pending.exchange.responseHeaders = head.headers.map { Header(name: $0.name, value: $0.value) }
-            context.write(wrapOutboundOut(.head(clientResponseHead(for: head, pending: &pending))), promise: nil)
+            let clientHead = clientResponseHead(for: head, pending: &pending)
+            context.write(wrapOutboundOut(.head(clientHead)), promise: nil)
             responseHeadSent = true
             state = .forwarding(pending)
 
@@ -287,13 +361,16 @@ extension ProxyConnectionHandler {
             pending.exchange.responseBody.append(buffer.readableBytesView)
             pending.exchange.bytesDown += buffer.readableBytes
             state = .forwarding(pending)
-            context.writeAndFlush(wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
+            if !pending.suppressResponseBody {
+                context.writeAndFlush(wrapOutboundOut(.body(.byteBuffer(buffer))), promise: nil)
+            }
 
         case .end:
             pending.exchange.state = .completed
             finish(pending.exchange)
             upstream?.close(promise: nil)
             upstream = nil
+            upstreamWaitingForClient = false
             responseHeadSent = false
             state = .idle
             let keepAlive = pending.keepAlive
@@ -301,7 +378,10 @@ extension ProxyConnectionHandler {
             context.writeAndFlush(wrapOutboundOut(.end(nil))).whenComplete { _ in
                 if !keepAlive { channel.close(promise: nil) }
             }
-            guard keepAlive else { return }
+            guard keepAlive else {
+                state = .closed
+                return
+            }
             let queued = queuedParts
             queuedParts = []
             for (index, part) in queued.enumerated() {
@@ -311,30 +391,42 @@ extension ProxyConnectionHandler {
                 }
                 handle(part, context: context)
             }
-            if pendingRead, case .forwarding = state {} else if pendingRead {
-                pendingRead = false
-                context.read()
+            if pendingRead {
+                if case .forwarding = state {} else {
+                    pendingRead = false
+                    context.read()
+                }
             }
         }
     }
 
     /// Re-frames the upstream response for the client connection, which may stay open.
+    /// The encoder adds no framing headers, so this decides them all.
     private func clientResponseHead(for head: HTTPResponseHead, pending: inout Pending) -> HTTPResponseHead {
         var headers = head.headers
-        headers.remove(name: "connection")
-        headers.remove(name: "keep-alive")
-        headers.remove(name: "proxy-connection")
+        Self.removeHopByHop(&headers)
 
-        let bodyless = pending.head.method == .HEAD || head.status == .noContent || head.status == .notModified
-        let framed = headers.contains(name: "content-length") || headers.contains(name: "transfer-encoding")
         let clientIsHTTP11 = pending.head.version.major > 1 || (pending.head.version.major == 1 && pending.head.version.minor >= 1)
-        if !bodyless, !framed {
-            if clientIsHTTP11 {
+        let bodyless = pending.head.method == .HEAD || head.status == .noContent || head.status == .notModified
+        let hasLength = headers.contains(name: "content-length")
+        let isChunked = headers[canonicalForm: "transfer-encoding"].contains { $0.lowercased() == "chunked" }
+
+        if bodyless {
+            // No body follows. Keep Content-Length as advertised (allowed for HEAD/304) but never
+            // claim chunked, or the encoder would write a chunk terminator.
+            pending.suppressResponseBody = true
+            headers.remove(name: "transfer-encoding")
+        } else if hasLength {
+            headers.remove(name: "transfer-encoding")
+        } else if clientIsHTTP11 {
+            if !isChunked {
+                headers.remove(name: "transfer-encoding")
                 headers.add(name: "transfer-encoding", value: "chunked")
-            } else {
-                // HTTP/1.0 can't do chunked: the end of the body is the end of the connection.
-                pending.keepAlive = false
             }
+        } else {
+            // HTTP/1.0 can't do chunked: the end of the body is the end of the connection.
+            headers.remove(name: "transfer-encoding")
+            pending.keepAlive = false
         }
         if !pending.keepAlive {
             headers.add(name: "connection", value: "close")
@@ -360,6 +452,7 @@ extension ProxyConnectionHandler {
 }
 
 /// Sends one request on a fresh upstream connection and passes response parts back to the owner.
+/// Reads one batch at a time, and only while the client can take more (back-pressure).
 private final class UpstreamHTTPHandler: ChannelInboundHandler {
     typealias InboundIn = HTTPClientResponsePart
     typealias OutboundOut = HTTPClientRequestPart
@@ -382,12 +475,22 @@ private final class UpstreamHTTPHandler: ChannelInboundHandler {
         }
         context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
         context.fireChannelActive()
+        context.read()
     }
 
     func channelRead(context: ChannelHandlerContext, data: NIOAny) {
         let part = unwrapInboundIn(data)
         if case .end = part { sawEnd = true }
         owner.value.upstreamPart(part)
+    }
+
+    func channelReadComplete(context: ChannelHandlerContext) {
+        guard !sawEnd else { return }
+        if owner.value.clientWritable {
+            context.read()
+        } else {
+            owner.value.upstreamPausedForClient()
+        }
     }
 
     func channelInactive(context: ChannelHandlerContext) {
@@ -413,6 +516,10 @@ extension ProxyConnectionHandler {
             respondError(.badRequest, message: "CONNECT needs host:port", context: context)
             return
         }
+        if isSelf(target) {
+            respondError(.loopDetected, message: "Refusing to tunnel to Sniffer itself.", context: context)
+            return
+        }
         var exchange = Exchange(
             id: server.nextID(),
             kind: .tunnel,
@@ -423,7 +530,7 @@ extension ProxyConnectionHandler {
             port: target.port
         )
         exchange.requestHeaders = head.headers.map { Header(name: $0.name, value: $0.value) }
-        state = .connecting
+        state = .connecting(exchange)
         server.emit(exchange)
         let started = exchange
 
@@ -439,6 +546,7 @@ extension ProxyConnectionHandler {
                 case .success(let peer):
                     handler.tunnelConnected(peer, exchange: started)
                 case .failure(let error):
+                    guard case .connecting = handler.state else { return }
                     var failed = started
                     failed.state = .failed("Could not connect: \(error)")
                     handler.finish(failed)
@@ -451,14 +559,14 @@ extension ProxyConnectionHandler {
 
     private func tunnelConnected(_ peer: Channel, exchange: Exchange) {
         guard case .connecting = state, let context else {
+            // The client left first; `channelInactive` already finished the exchange.
             peer.close(promise: nil)
             return
         }
         state = .tunnelReady
 
-        var headers = HTTPHeaders()
-        headers.add(name: "content-length", value: "0")
-        context.write(wrapOutboundOut(.head(HTTPResponseHead(version: .http1_1, status: .ok, headers: headers))), promise: nil)
+        // RFC 9110 §9.3.6: a 2xx to CONNECT carries no Content-Length or Transfer-Encoding.
+        context.write(wrapOutboundOut(.head(HTTPResponseHead(version: .http1_1, status: .ok))), promise: nil)
         context.writeAndFlush(wrapOutboundOut(.end(nil)), promise: nil)
 
         do {

@@ -1,0 +1,76 @@
+name: Sniffer
+options:
+  bundleIdPrefix: com.gloomikon
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+  developmentLanguage: en
+  xcodeVersion: "27.0"
+packages:
+  SnifferCore:
+    path: Packages/SnifferCore
+settings:
+  base:
+    # Ad-hoc signing: the app must build and install on Macs without an Apple account.
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    SWIFT_VERSION: "6.0"
+    SWIFT_DEFAULT_ACTOR_ISOLATION: MainActor
+    SWIFT_APPROACHABLE_CONCURRENCY: YES
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  Sniffer:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sniffer
+    dependencies:
+      - package: SnifferCore
+        product: SnifferCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.gloomikon.sniffer
+        INFOPLIST_KEY_CFBundleDisplayName: Sniffer
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
+        GENERATE_INFOPLIST_FILE: YES
+        ENABLE_APP_SANDBOX: NO
+        ENABLE_HARDENED_RUNTIME: NO
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        SWIFT_EMIT_LOC_STRINGS: YES
+      configs:
+        # Release (what `make install` puts in /Applications) runs hardened even with ad-hoc signing:
+        # it blocks code injection into the process that holds the CA key. Xcode skips the runtime
+        # flag for ad-hoc ("-") signing unless asked explicitly. Debug stays unhardened so the test
+        # bundle can load into the app.
+        Release:
+          ENABLE_HARDENED_RUNTIME: YES
+          OTHER_CODE_SIGN_FLAGS: "--options=runtime"
+        Debug:
+          PRODUCT_BUNDLE_IDENTIFIER: com.gloomikon.sniffer.debug
+          INFOPLIST_KEY_CFBundleDisplayName: Sniffer Debug
+          PRODUCT_NAME: Sniffer Debug
+          PRODUCT_MODULE_NAME: Sniffer
+  SnifferTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: SnifferTests
+    dependencies:
+      - target: Sniffer
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.gloomikon.sniffer.tests
+      configs:
+        Debug:
+          TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Sniffer Debug.app/Contents/MacOS/Sniffer Debug"
+schemes:
+  Sniffer:
+    build:
+      targets:
+        Sniffer: all
+    test:
+      targets:
+        - SnifferTests

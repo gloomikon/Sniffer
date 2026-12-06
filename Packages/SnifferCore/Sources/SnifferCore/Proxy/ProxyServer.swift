@@ -23,8 +23,23 @@ public final class ProxyServer: Sendable {
         self.group = MultiThreadedEventLoopGroup(numberOfThreads: 2)
     }
 
+    public enum StartError: Error, LocalizedError {
+        case portInUse(Int)
+
+        public var errorDescription: String? {
+            switch self {
+            case .portInUse(let port): "Another app is already listening on port \(port)."
+            }
+        }
+    }
+
     /// Starts listening on 127.0.0.1 only: the proxy is never reachable from the network.
     public func start() async throws {
+        // SO_REUSEADDR lets this bind succeed even when another process listens on *:port, which would
+        // silently steal its loopback traffic. Probe first.
+        if port != 0, await Self.somethingListens(onPort: port, group: group) {
+            throw StartError.portInUse(port)
+        }
         let bootstrap = ServerBootstrap(group: group)
             .serverChannelOption(.backlog, value: 256)
             .serverChannelOption(.socketOption(.so_reuseaddr), value: 1)
@@ -50,6 +65,19 @@ public final class ProxyServer: Sendable {
             return channel
         }
         try? await channel?.close()
+    }
+
+    private static func somethingListens(onPort port: Int, group: EventLoopGroup) async -> Bool {
+        do {
+            let channel = try await ClientBootstrap(group: group)
+                .connectTimeout(.milliseconds(300))
+                .connect(host: "127.0.0.1", port: port)
+                .get()
+            try? await channel.close()
+            return true
+        } catch {
+            return false
+        }
     }
 
     func nextID() -> Int {

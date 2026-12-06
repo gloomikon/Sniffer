@@ -47,6 +47,24 @@ Source of truth for scope: `docs/features.md`. Design: link in `CLAUDE.md`.
 - MCP masking covers headers, query strings, JSON bodies (`access_token`, `refreshToken`, `key`…), `test_script` results and `console.log`.
 - Total memory cap for captured traffic, not only per body.
 
+## Security design (security-auditor, milestone 1 review)
+
+- **Stable local signing identity:** a self-signed code-signing certificate in the login keychain (no Apple account), used for Debug, Release and the helper. Keychain ACL and the helper's caller check pin it; a key-access prompt after a rebuild then means something is wrong. `make install` creates it once if missing.
+- **Hardened runtime on** (works with ad-hoc / self-signed) so other processes can't inject into Sniffer and use the CA key.
+- **Root CA:** non-extractable, unlocked-only, this-device-only. Trust on the Mac itself is opt-in (simulators cover the main case); when on, `-p ssl` only, short lifetime, "Remove trust" button. Upstream TLS keeps full validation, never falls back.
+- **Helper:** caller checked by XPC audit token + pinned certificate (not PID, not path — `/Applications` is admin-writable). Binary copied to `/Library/PrivilegedHelperTools/` as `root:wheel 0755`, never run from the bundle. Accepts only 127.0.0.1 + fixed port, checks the listener belongs to the caller. SCPreferences or `Process` with argument arrays, never shell strings. Proxy set to literal `127.0.0.1`, only after Sniffer's bind succeeded.
+- **Network mode (real iPhone):** opt-in, proxy password or device allowlist, block loopback/link-local/private targets by resolved address.
+- **Control socket / MCP:** socket in a 0700 directory created with umask 0077, peer uid check, unlink only our own stale socket. Captured bodies are prompt-injection input: MCP has no tool that enables rules or exports unmasked data; enabling stays UI-only. JavaScriptCore scripts get no network/file access, keep a timeout. Strip `user:pass@` from URLs and mask `Proxy-Authorization` in MCP/HAR.
+- **Clipboard:** copy actions use `NSPasteboard` with `.currentHostOnly` (no Universal Clipboard).
+
+## Deferred from milestone 1 review
+
+- Stream request bodies upstream instead of buffering (now capped at 100 MB → 413).
+- Idle timeouts (IdleStateHandler) for slow clients, silent upstreams and idle tunnels; cap on open connections.
+- Forward upstream trailers. Close child channels in `ProxyServer.stop()`.
+- Test for response back-pressure with a slow reader.
+- Hardened runtime is Release-only (Debug must load the test bundle).
+
 ## Risks / open questions
 
 - `security add-trusted-cert` for the user domain shows a system password prompt — acceptable (explicit owner action).
