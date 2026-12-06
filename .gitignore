@@ -12,3 +12,4 @@ Config/Secrets.xcconfig
 __pycache__/
 build-release.noindex/
 .build/
+CLAUDE.local.md
