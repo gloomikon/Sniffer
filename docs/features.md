@@ -23,6 +23,11 @@ Shape: one main window — sidebar (apps / domains), request list, detail pane (
      - Built-in editor, test on a captured request, `console.log` into the app's own log pane.
      - Example — turn a real response into a 2FA challenge: the backend answers the first `PATCH /profile` (no 2FA header) with `200`; `onResponse` replaces it with `401` + a JWT in the body; the retried `PATCH` with `X-2FA-Token` passes through and the real `200` reaches the app.
      - Example — fully mocked 2FA: first `PATCH /profile` gets `401` + a JWT in the body; a repeated `PATCH` with `X-2FA-Token` gets `200` (answered by the script, or forwarded with the header stripped).
+   - **Map Remote**: URL pattern → another server (`prod → http://localhost:3000`). Scheme, host and port come from the destination; path and query are kept by default (the destination's path becomes a prefix); the Host header follows.
+   - **Block List**: URL pattern → answer 403 (or another status) or drop the connection, without contacting the server.
+   - **Order**: Block List, then Map Local, then scripts (in folder/rule order), then Map Remote. Block, Map Local and Map Remote match the URL the app sent.
+   - **Share a folder** (owner request 2026-12-06): «Export…» writes one `<Folder>.snifferrules` file (a ZIP: `manifest.json`, `folder.json`, rule files and the bodies/scripts they use; no captured traffic). Opening it in Sniffer adds the folder; every rule arrives switched off with an «Imported» badge until the owner reviews it (patterns, destinations, script code). Re-importing a newer export of the same folder can replace the earlier import.
+   - **Rules window** works like Proxyman's tools: quick filter by kind (Map Local / Map Remote / Block / Script), search, drag rules between folders, folder on/off checkbox.
    - **Create from traffic**: right-click a captured request → «Map Local…» / «Script…» prefills the pattern and the current response.
    - Rewritten requests are marked in the list (badge with the rule name).
 9. **Local MCP server — an agent sets up rules for the owner** (owner request 2026-12-06).
@@ -43,7 +48,7 @@ Shape: one main window — sidebar (apps / domains), request list, detail pane (
 ## Later
 
 - Real iPhone over Wi-Fi (proxy on the Mac's IP + profile with the root CA via local web page / QR).
-- Map Remote (redirect host, e.g. prod → localhost), breakpoints (pause and edit request/response by hand).
+- Breakpoints (pause and edit request/response by hand).
 - Network conditions (slow 3G, offline, latency).
 - HTTP/2, WebSocket frames, gRPC.
 - Export/import HAR. Compare two requests.
@@ -51,4 +56,4 @@ Shape: one main window — sidebar (apps / domains), request list, detail pane (
 
 ## Not planned
 
-- Team sharing, cloud sync, App Store build.
+- Cloud sync, App Store build. (Sharing is file-based: `.snifferrules` archives or the rules folder in git.)

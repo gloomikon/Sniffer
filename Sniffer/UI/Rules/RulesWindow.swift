@@ -1,11 +1,15 @@
 import AppKit
 import SnifferRules
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Rules: folders and rules on the left, the editor on the right, rule logs at the bottom.
+/// Works like Proxyman's tool windows (Map Local, Map Remote, Block List, Scripting) in one
+/// window: the quick filter at the top of the sidebar picks the kind.
 struct RulesWindow: View {
     let model: AppModel
     @Environment(AppRouter.self) private var router
+    @Environment(\.openWindow) private var openWindow
 
     @State private var renaming: RuleFolder?
     @State private var renameText = ""
@@ -13,14 +17,25 @@ struct RulesWindow: View {
     @State private var deletingRule: Rule?
     /// An agent-made rule waiting for the owner to confirm turning it on.
     @State private var confirmingAgentRule: Rule?
+    /// Imported rules being reviewed before they may run.
+    @State private var reviewing: ReviewRequest?
+    @State private var exporting: RuleFolder?
 
     private var rules: RulesController { model.rules }
+    private var nav: RulesNavigation { RulesNavigation.shared }
+
+    struct ReviewRequest: Identifiable {
+        let id = UUID()
+        let title: String
+        let rules: [Rule]
+    }
 
     var body: some View {
         @Bindable var router = router
+        @Bindable var nav = nav
         NavigationSplitView {
             sidebar(selection: $router.selectedRuleID)
-                .navigationSplitViewColumnWidth(min: 220, ideal: 270, max: 400)
+                .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 460)
         } detail: {
             VSplitView {
                 VStack(spacing: 0) {
@@ -33,13 +48,7 @@ struct RulesWindow: View {
                                        onSetEnabled: { setEnabled($0, $1) })
                             .id(rule.id)
                     } else {
-                        ContentUnavailableView {
-                            Label(rules.folders.isEmpty ? "No rules yet" : "No rule selected", systemImage: "wand.and.stars")
-                        } description: {
-                            Text("Rules answer requests from local files (Map Local) or change them with JavaScript (Script). Right-click a request in the main window to start from real traffic.")
-                        } actions: {
-                            newRuleMenu
-                        }
+                        emptyDetail
                     }
                 }
                 .frame(minHeight: 300, maxHeight: .infinity)
@@ -47,27 +56,30 @@ struct RulesWindow: View {
                     .frame(minHeight: 100, idealHeight: 170)
             }
         }
-        .navigationTitle("Rules")
+        .searchable(text: $nav.searchText, placement: .sidebar, prompt: "Filter rules")
+        .navigationTitle(nav.kindFilter.map(Self.windowTitle) ?? "Rules")
         .navigationSubtitle(subtitle)
-        .toolbar {
-            ToolbarItem { newRuleMenu }
-            ToolbarItem {
-                Button {
-                    newFolder()
-                } label: {
-                    Label("New Folder", systemImage: "folder.badge.plus")
+        .toolbar { toolbar }
+        .onAppear {
+            nav.rulesWindowVisible = true
+            nav.register(openWindow)
+        }
+        .onDisappear { nav.rulesWindowVisible = false }
+        .sheet(item: $nav.pendingImport) { request in
+            ArchiveImportFlow(request: request, rules: rules) { folder in
+                nav.pendingImport = nil
+                nav.searchText = ""
+                if let first = folder.flatMap({ f in rules.folders.first { $0.id == f.id } })?.rules.first {
+                    nav.kindFilter = nil
+                    router.selectedRuleID = first.id
                 }
-                .help("New folder")
             }
-            ToolbarItem {
-                Button {
-                    if let url = rules.rootURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                } label: {
-                    Label("Reveal in Finder", systemImage: "folder")
-                }
-                .help("Show the rules folder in Finder")
-                .disabled(rules.rootURL == nil)
-            }
+        }
+        .sheet(item: $reviewing) { request in
+            ImportReviewView(title: request.title, rules: request.rules, controller: rules) { reviewing = nil }
+        }
+        .sheet(item: $exporting) { folder in
+            ExportFolderSheet(folder: folder, rules: rules) { exporting = nil }
         }
         .alert("Rename folder", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $renameText)
@@ -84,7 +96,10 @@ struct RulesWindow: View {
             isPresented: Binding(get: { deletingFolder != nil }, set: { if !$0 { deletingFolder = nil } })
         ) {
             Button("Delete Folder", role: .destructive) {
-                if let folder = deletingFolder { rules.deleteFolder(folder) }
+                if let folder = deletingFolder {
+                    if let id = router.selectedRuleID, folder.rules.contains(where: { $0.id == id }) { router.selectedRuleID = nil }
+                    rules.deleteFolder(folder)
+                }
                 deletingFolder = nil
             }
         } message: {
@@ -114,86 +129,291 @@ struct RulesWindow: View {
         }
     }
 
-    private var subtitle: String {
-        let on = rules.enabledRuleCount
-        let folders = rules.folders.filter { $0.enabled && $0.rules.contains(where: \.enabled) }.count
-        return on == 0 ? "No active rules" : "\(on) active in \(folders) \(folders == 1 ? "folder" : "folders")"
+    static func windowTitle(_ kind: RuleKind) -> String {
+        switch kind {
+        case .mapLocal: "Map Local"
+        case .mapRemote: "Map Remote"
+        case .block: "Block List"
+        case .script: "Scripting"
+        }
     }
 
-    /// Agent-made rules are turned on only after the owner has seen what they do.
+    private var subtitle: String {
+        let on = rules.enabledRuleCount
+        let folders = rules.folders.filter { $0.enabled && $0.rules.contains { $0.enabled && !$0.needsReview } }.count
+        var text = on == 0 ? "No active rules" : "\(on) active in \(folders) \(folders == 1 ? "folder" : "folders")"
+        let review = rules.rulesNeedingReview
+        if review > 0 { text += " · \(review) to review" }
+        return text
+    }
+
+    // MARK: Toolbar
+
+    @ToolbarContentBuilder
+    private var toolbar: some ToolbarContent {
+        ToolbarItem { newRuleMenu }
+        ToolbarItem {
+            Button {
+                newFolder()
+            } label: {
+                Label("New Folder", systemImage: "folder.badge.plus")
+            }
+            .help("New folder")
+        }
+        ToolbarItem {
+            Button {
+                RulesMenu.importRules(model: model, openWindow: openWindow)
+            } label: {
+                Label("Import", systemImage: "square.and.arrow.down")
+            }
+            .help("Import a .snifferrules file")
+        }
+        ToolbarItem {
+            Button {
+                exporting = selectedFolder
+            } label: {
+                Label("Export Folder…", systemImage: "square.and.arrow.up")
+            }
+            .help(selectedFolder.map { "Export “\($0.name)” as a .snifferrules file" } ?? "Select a rule to export its folder")
+            .disabled(selectedFolder?.rules.isEmpty ?? true)
+        }
+        ToolbarItem {
+            Button {
+                if let url = rules.rootURL { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+            } label: {
+                Label("Reveal in Finder", systemImage: "arrow.up.forward.app")
+            }
+            .help("Show the rules folder in Finder")
+            .disabled(rules.rootURL == nil)
+        }
+    }
+
+    private var selectedFolder: RuleFolder? {
+        router.selectedRuleID.flatMap { rules.folder(ofRule: $0) } ?? (rules.folders.count == 1 ? rules.folders.first : nil)
+    }
+
+    private var newRuleMenu: some View {
+        Menu {
+            ForEach(RuleKind.allCases, id: \.self) { kind in
+                Button("\(kind.title) Rule") { newRule(kind) }
+            }
+        } label: {
+            Label("New Rule", systemImage: "plus")
+        } primaryAction: {
+            newRule(nav.kindFilter ?? .mapLocal)
+        }
+        .keyboardShortcut("n", modifiers: .command)
+        .help("New rule (click), or choose a kind")
+        .fixedSize()
+    }
+
+    @ViewBuilder
+    private var emptyDetail: some View {
+        ContentUnavailableView {
+            Label(rules.folders.isEmpty ? "No rules yet" : "No rule selected", systemImage: icon(nav.kindFilter))
+        } description: {
+            Text(Self.explanation(nav.kindFilter))
+        } actions: {
+            HStack {
+                newRuleMenu
+                Button("Import…") { RulesMenu.importRules(model: model, openWindow: openWindow) }
+            }
+        }
+    }
+
+    static func explanation(_ kind: RuleKind?) -> String {
+        switch kind {
+        case .mapLocal: "Map Local answers matching requests from a local file: status, headers and body. The request never reaches the server."
+        case .mapRemote: "Map Remote sends matching requests to another server, e.g. production to localhost, keeping the path and query."
+        case .block: "Block List answers matching requests with 403 or drops the connection, without contacting the server."
+        case .script: "Scripts change requests and responses with JavaScript, or answer them, with state kept between requests."
+        case nil: "Group rules for a feature in a folder: Map Local, Map Remote, Block and Script rules. Export the folder to share it; right-click a request in the main window to start from real traffic."
+        }
+    }
+
+    private func icon(_ kind: RuleKind?) -> String {
+        switch kind {
+        case .mapLocal: "doc.badge.arrow.up"
+        case .mapRemote: "arrow.triangle.branch"
+        case .block: "nosign"
+        case .script: "curlybraces"
+        case nil: "wand.and.stars"
+        }
+    }
+
+    // MARK: Sidebar
+
+    private var isFiltering: Bool {
+        nav.kindFilter != nil || !nav.searchText.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    private func visibleRules(_ folder: RuleFolder) -> [Rule] {
+        let query = nav.searchText.trimmingCharacters(in: .whitespaces)
+        let folderMatches = !query.isEmpty && folder.name.localizedCaseInsensitiveContains(query)
+        return folder.rules.filter { rule in
+            if let kind = nav.kindFilter, rule.kind != kind { return false }
+            guard !query.isEmpty, !folderMatches else { return true }
+            return rule.name.localizedCaseInsensitiveContains(query)
+                || rule.pattern.localizedCaseInsensitiveContains(query)
+                || (rule.method?.localizedCaseInsensitiveContains(query) ?? false)
+                || (rule.mapRemote?.destination.localizedCaseInsensitiveContains(query) ?? false)
+        }
+    }
+
+    private func sidebar(selection: Binding<String?>) -> some View {
+        @Bindable var nav = nav
+        return VStack(spacing: 0) {
+            Picker("Kind", selection: $nav.kindFilter) {
+                Text("All").tag(RuleKind?.none)
+                Text("Local").tag(RuleKind?.some(.mapLocal))
+                Text("Remote").tag(RuleKind?.some(.mapRemote))
+                Text("Block").tag(RuleKind?.some(.block))
+                Text("Script").tag(RuleKind?.some(.script))
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .help("Show one kind of rule")
+
+            List(selection: selection) {
+                ForEach(rules.folders) { folder in
+                    let visible = visibleRules(folder)
+                    if !isFiltering || !visible.isEmpty {
+                        folderSection(folder, visible: visible)
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+            .overlay { sidebarOverlay }
+            .onDeleteCommand {
+                if let id = router.selectedRuleID, let rule = rules.rule(id: id) { deletingRule = rule }
+            }
+        }
+        .safeAreaInset(edge: .bottom) {
+            if !rules.loadErrors.isEmpty {
+                LoadErrorsFooter(errors: rules.loadErrors)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var sidebarOverlay: some View {
+        if rules.folders.isEmpty {
+            VStack(spacing: 8) {
+                Text("No folders").foregroundStyle(.secondary)
+                Button("New Folder") { newFolder() }
+                Button("Import…") { RulesMenu.importRules(model: model, openWindow: openWindow) }
+            }
+        } else if isFiltering, !rules.folders.contains(where: { !visibleRules($0).isEmpty }) {
+            Text(nav.searchText.isEmpty ? "No \(nav.kindFilter?.title ?? "") rules" : "No matching rules")
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func folderSection(_ folder: RuleFolder, visible: [Rule]) -> some View {
+        Section {
+            ForEach(visible) { rule in
+                RuleRow(rule: rule, folderEnabled: folder.enabled, edited: router.editedRuleID == rule.id) { setEnabled(rule, $0) }
+                    .tag(Optional(rule.id))
+                    .itemProvider { NSItemProvider(object: RuleDrag.payload(rule.id) as NSString) }
+                    .contextMenu { ruleMenu(rule, in: folder) }
+            }
+            .onMove(perform: isFiltering ? nil : { from, to in
+                var ids = folder.rules.map(\.id)
+                ids.move(fromOffsets: from, toOffset: to)
+                rules.reorderRules(inFolder: folder.id, ids)
+            })
+            .onInsert(of: [.plainText]) { index, providers in
+                // A rule dropped here from another folder (same-folder drags go through onMove).
+                let fullIndex = index < visible.count
+                    ? folder.rules.firstIndex { $0.id == visible[index].id }
+                    : visible.last.flatMap { last in folder.rules.firstIndex { $0.id == last.id }.map { $0 + 1 } }
+                RuleDrag.load(providers) { id in rules.moveRule(id: id, toFolder: folder.id, at: fullIndex) }
+            }
+            if folder.rules.isEmpty {
+                Text("No rules: right-click the folder to add one, or drag rules here").font(.caption).foregroundStyle(.tertiary)
+            }
+        } header: {
+            FolderHeader(folder: folder, review: { reviewFolder(folder) }) { rules.setFolderEnabled(folder, $0) }
+                .dropDestination(for: String.self) { items, _ in
+                    let ids = items.compactMap(RuleDrag.ruleID)
+                    for id in ids { rules.moveRule(id: id, toFolder: folder.id, at: nil) }
+                    return !ids.isEmpty
+                }
+                .contextMenu { folderMenu(folder) }
+        }
+    }
+
+    @ViewBuilder
+    private func ruleMenu(_ rule: Rule, in folder: RuleFolder) -> some View {
+        let on = rule.enabled && !rule.needsReview
+        Button(on ? "Turn Off" : (rule.needsReview || rule.createdBy == .agent ? "Turn On…" : "Turn On")) { setEnabled(rule, !on) }
+        Button("Duplicate") {
+            if let copy = rules.duplicateRule(rule) { router.selectedRuleID = copy.id }
+        }
+        if rules.folders.count > 1 {
+            Menu("Move to") {
+                ForEach(rules.folders.filter { $0.id != folder.id }) { target in
+                    Button(target.name) { rules.moveRule(id: rule.id, toFolder: target.id, at: nil) }
+                }
+            }
+        }
+        if let url = rules.contentURL(of: rule) {
+            Divider()
+            Button("Open \(rule.kind == .script ? "Script" : "Body") in Editor") { NSWorkspace.shared.open(url) }
+            Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        }
+        Divider()
+        Button("Delete…", role: .destructive) { deletingRule = rule }
+    }
+
+    @ViewBuilder
+    private func folderMenu(_ folder: RuleFolder) -> some View {
+        ForEach(RuleKind.allCases, id: \.self) { kind in
+            Button("New \(kind.title) Rule") { newRule(kind, in: folder.id) }
+        }
+        Divider()
+        if !folder.rulesNeedingReview.isEmpty {
+            Button("Review Imported Rules…") { reviewFolder(folder) }
+        }
+        Button("Export…") { exporting = folder }
+            .disabled(folder.rules.isEmpty)
+        Button("Rename…") {
+            renameText = folder.name
+            renaming = folder
+        }
+        Button("Move Up") { rules.moveFolder(folder, by: -1) }
+            .disabled(rules.folders.first?.id == folder.id)
+        Button("Move Down") { rules.moveFolder(folder, by: 1) }
+            .disabled(rules.folders.last?.id == folder.id)
+        if let url = rules.store?.directoryURL(ofFolder: folder.id) {
+            Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
+        }
+        Divider()
+        Button("Delete…", role: .destructive) { deletingFolder = folder }
+    }
+
+    // MARK: Actions
+
+    /// Agent-made rules are turned on only after the owner has seen what they do; imported rules
+    /// go through the import review.
     private func setEnabled(_ rule: Rule, _ enabled: Bool) {
-        if enabled, rule.createdBy == .agent {
+        if enabled, rule.needsReview {
+            reviewing = ReviewRequest(title: "Turn on “\(rule.name)”?", rules: [rule])
+        } else if enabled, rule.createdBy == .agent {
             confirmingAgentRule = rule
         } else {
             rules.setRuleEnabled(rule, enabled)
         }
     }
 
-    private var newRuleMenu: some View {
-        Menu {
-            Button("Map Local Rule") { newRule(.mapLocal) }
-            Button("Script Rule") { newRule(.script) }
-        } label: {
-            Label("New Rule", systemImage: "plus")
-        }
-        .help("New rule")
-        .fixedSize()
+    private func reviewFolder(_ folder: RuleFolder) {
+        let pending = folder.rulesNeedingReview
+        guard !pending.isEmpty else { return }
+        reviewing = ReviewRequest(title: "Turn on rules from “\(folder.name)”?", rules: pending)
     }
-
-    // MARK: Sidebar
-
-    private func sidebar(selection: Binding<String?>) -> some View {
-        List(selection: selection) {
-            ForEach(rules.folders) { folder in
-                Section {
-                    ForEach(folder.rules) { rule in
-                        RuleRow(rule: rule, folderEnabled: folder.enabled, edited: router.editedRuleID == rule.id) { setEnabled(rule, $0) }
-                            .tag(Optional(rule.id))
-                            .contextMenu {
-                                Button(rule.enabled ? "Turn Off" : "Turn On") { setEnabled(rule, !rule.enabled) }
-                                if let url = rules.contentURL(of: rule) {
-                                    Button("Open \(rule.kind == .script ? "Script" : "Body") in Editor") { NSWorkspace.shared.open(url) }
-                                    Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([url]) }
-                                }
-                                Divider()
-                                Button("Delete…", role: .destructive) { deletingRule = rule }
-                            }
-                    }
-                    if folder.rules.isEmpty {
-                        Text("Empty folder").font(.caption).foregroundStyle(.tertiary)
-                    }
-                } header: {
-                    FolderHeader(folder: folder) { rules.setFolderEnabled(folder, $0) }
-                        .contextMenu {
-                            Button("New Map Local Rule") { newRule(.mapLocal, in: folder.id) }
-                            Button("New Script Rule") { newRule(.script, in: folder.id) }
-                            Divider()
-                            Button("Rename…") {
-                                renameText = folder.name
-                                renaming = folder
-                            }
-                            Button("Delete…", role: .destructive) { deletingFolder = folder }
-                        }
-                }
-            }
-        }
-        .listStyle(.sidebar)
-        .safeAreaInset(edge: .bottom) {
-            if !rules.loadErrors.isEmpty {
-                LoadErrorsFooter(errors: rules.loadErrors)
-            }
-        }
-        .overlay {
-            if rules.folders.isEmpty {
-                VStack(spacing: 8) {
-                    Text("No folders").foregroundStyle(.secondary)
-                    Button("New Folder") { newFolder() }
-                }
-            }
-        }
-    }
-
-    // MARK: Actions
 
     private func newFolder() {
         guard let folder = rules.createFolder(name: "New Folder") else { return }
@@ -206,17 +426,44 @@ struct RulesWindow: View {
             ?? router.selectedRuleID.flatMap { rules.folder(ofRule: $0)?.id }
             ?? rules.defaultFolderID()
         guard let folderID else { return }
-        let rule = Rule(
-            name: kind == .script ? "New script" : "New Map Local",
-            kind: kind,
-            pattern: "api.example.com/v1/*",
-            mapLocal: kind == .mapLocal
-                ? MapLocalConfig(status: 200, headers: [RuleHeader(name: "Content-Type", value: "application/json")])
-                : nil
-        )
-        let content = kind == .script ? RuleDrafts.scriptTemplate : "{\n  \"ok\": true\n}\n"
+        var rule = Rule(name: "New \(kind.title)", kind: kind, pattern: "api.example.com/v1/*")
+        var content: String?
+        switch kind {
+        case .mapLocal:
+            rule.mapLocal = MapLocalConfig(status: 200, headers: [RuleHeader(name: "Content-Type", value: "application/json")])
+            content = "{\n  \"ok\": true\n}\n"
+        case .mapRemote:
+            rule.pattern = "api.example.com/*"
+            rule.mapRemote = MapRemoteConfig(destination: "http://localhost:3000")
+        case .block:
+            rule.pattern = "ads.example.com/*"
+            rule.block = BlockConfig()
+        case .script:
+            content = RuleDrafts.scriptTemplate
+        }
         if let created = rules.createRule(rule, inFolder: folderID, content: content) {
+            if let filter = nav.kindFilter, filter != kind { nav.kindFilter = kind }
             router.selectedRuleID = created.id
+        }
+    }
+}
+
+/// Drag payload for moving rules between folders: plain text with a prefix, so stray text drops are ignored.
+enum RuleDrag {
+    nonisolated private static let prefix = "sniffer-rule:"
+
+    nonisolated static func payload(_ id: String) -> String { prefix + id }
+
+    nonisolated static func ruleID(_ text: String) -> String? {
+        text.hasPrefix(prefix) ? String(text.dropFirst(prefix.count)) : nil
+    }
+
+    static func load(_ providers: [NSItemProvider], perform: @escaping @MainActor (String) -> Void) {
+        for provider in providers where provider.canLoadObject(ofClass: NSString.self) {
+            _ = provider.loadObject(ofClass: NSString.self) { object, _ in
+                guard let text = object as? String, let id = ruleID(text) else { return }
+                Task { @MainActor in perform(id) }
+            }
         }
     }
 }
@@ -225,18 +472,31 @@ struct RulesWindow: View {
 
 private struct FolderHeader: View {
     let folder: RuleFolder
+    let review: () -> Void
     let setEnabled: (Bool) -> Void
 
     var body: some View {
-        HStack {
-            Text(folder.name)
-                .lineLimit(1)
-            Spacer()
-            Toggle("", isOn: Binding(get: { folder.enabled }, set: { setEnabled($0) }))
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .labelsHidden()
-                .accessibilityLabel("Folder \(folder.name) on")
+        HStack(spacing: 6) {
+            Toggle(isOn: Binding(get: { folder.enabled }, set: { setEnabled($0) })) {
+                Text(folder.name).lineLimit(1)
+            }
+            .toggleStyle(.checkbox)
+            .help(folder.enabled ? "Folder on: its checked rules run" : "Folder off: none of its rules run")
+            .accessibilityLabel("Folder \(folder.name)")
+            Spacer(minLength: 4)
+            let pending = folder.rulesNeedingReview.count
+            if pending > 0 {
+                Button("Review \(pending)", action: review)
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .help("\(pending) imported \(pending == 1 ? "rule waits" : "rules wait") for review before they can run")
+                    .accessibilityLabel("Review \(pending) imported \(pending == 1 ? "rule" : "rules")")
+            }
+            Text("\(folder.rules.count)")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.tertiary)
+                .accessibilityLabel("\(folder.rules.count) \(folder.rules.count == 1 ? "rule" : "rules")")
         }
     }
 }
@@ -247,21 +507,42 @@ private struct RuleRow: View {
     let edited: Bool
     let setEnabled: (Bool) -> Void
 
-    private var needsReview: Bool { rule.createdBy == .agent && !rule.enabled }
+    private var active: Bool { folderEnabled && rule.enabled && !rule.needsReview }
 
     var body: some View {
-        HStack(spacing: 6) {
-            KindBadge(kind: rule.kind)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(rule.name)
-                    .lineLimit(1)
-                    .foregroundStyle(folderEnabled && rule.enabled ? .primary : .secondary)
-                if needsReview {
-                    Text("Made by agent — review and enable")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                } else if rule.createdBy == .agent {
-                    Text("Made by agent").font(.caption).foregroundStyle(.secondary)
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Toggle("", isOn: Binding(get: { rule.enabled && !rule.needsReview }, set: { setEnabled($0) }))
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+                .accessibilityLabel("Rule \(rule.name)")
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    KindBadge(kind: rule.kind)
+                    Text(rule.name)
+                        .lineLimit(1)
+                        .foregroundStyle(active ? .primary : .secondary)
+                    if rule.needsReview {
+                        Badge(text: "IMPORTED", color: .orange)
+                            .help("Imported from \(rule.imported?.source ?? "an archive"): review it before it can run")
+                    } else if rule.createdBy == .agent {
+                        Badge(text: rule.enabled ? "AGENT" : "AGENT · REVIEW", color: .orange)
+                    }
+                }
+                HStack(spacing: 4) {
+                    if let method = rule.method, !method.isEmpty, method != "*" {
+                        Text(method.uppercased()).fontWeight(.semibold)
+                    }
+                    Text(rule.pattern).truncationMode(.middle)
+                }
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                if let destination = rule.mapRemote?.destination, rule.kind == .mapRemote {
+                    Text("→ \(destination)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                 }
             }
             Spacer(minLength: 4)
@@ -270,12 +551,8 @@ private struct RuleRow: View {
                     .help("Unsaved changes")
                     .accessibilityLabel("Edited")
             }
-            Toggle("", isOn: Binding(get: { rule.enabled }, set: { setEnabled($0) }))
-                .toggleStyle(.checkbox)
-                .labelsHidden()
-                .accessibilityLabel("Rule \(rule.name) on")
         }
-        .help(rule.pattern)
+        .help(RuleText.target(rule).map { "\(RuleText.match(rule))\n\($0)" } ?? RuleText.match(rule))
     }
 }
 
@@ -285,6 +562,8 @@ struct KindBadge: View {
     var body: some View {
         switch kind {
         case .mapLocal: Badge(text: "LOCAL", color: .green)
+        case .mapRemote: Badge(text: "REMOTE", color: .blue)
+        case .block: Badge(text: "BLOCK", color: .red)
         case .script: Badge(text: "SCRIPT", color: .purple)
         }
     }
@@ -345,17 +624,6 @@ private struct AgentRuleConfirmation: View {
     let confirm: () -> Void
     let cancel: () -> Void
 
-    /// URLs written in the script or body: where it may point requests.
-    private var urls: [String] {
-        let pattern = #"https?://[^\s"'`)<>]+"#
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return [] }
-        let range = NSRange(source.startIndex..., in: source)
-        var seen = Set<String>()
-        return regex.matches(in: source, range: range).compactMap { match in
-            Range(match.range, in: source).map { String(source[$0]) }
-        }.filter { seen.insert($0).inserted }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Turn on “\(rule.name)”?").font(.title3.bold())
@@ -368,22 +636,22 @@ private struct AgentRuleConfirmation: View {
                 }
                 GridRow {
                     Text("Matches").foregroundStyle(.secondary)
-                    Text("\(rule.method?.uppercased() ?? "Any method") \(rule.pattern)").font(.callout.monospaced()).textSelection(.enabled)
+                    Text(RuleText.match(rule)).font(.callout.monospaced()).textSelection(.enabled)
                 }
-                if let status = rule.mapLocal?.status, rule.kind == .mapLocal {
+                if let target = RuleText.target(rule) {
                     GridRow {
-                        Text("Answers").foregroundStyle(.secondary)
-                        Text("Status \(status), the request never reaches the server")
+                        Text("Does").foregroundStyle(.secondary)
+                        Text(target)
                     }
                 }
             }
-            let urls = self.urls
+            let urls = RuleText.urls(in: source)
             if !urls.isEmpty {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("URLs in the \(rule.kind == .script ? "script" : "body") — requests may be sent there:")
+                    Text("URLs in the \(rule.kind == .script ? "script" : "body"), requests may be sent there:")
                         .font(.callout)
                         .foregroundStyle(.orange)
-                    ForEach(urls.prefix(10), id: \.self) { Text($0).font(.callout.monospaced()).textSelection(.enabled) }
+                    ForEach(urls, id: \.self) { Text($0).font(.callout.monospaced()).textSelection(.enabled) }
                 }
             }
             Text(rule.kind == .script ? "Script" : "Body").font(.headline)

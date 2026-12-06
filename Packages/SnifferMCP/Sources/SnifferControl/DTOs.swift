@@ -119,7 +119,31 @@ public struct RequestDetail: Codable, Sendable, Hashable {
 
 // MARK: - Rules
 
-public enum RuleKind: String, Codable, Sendable, CaseIterable { case mapLocal, script }
+public enum RuleKind: String, Codable, Sendable, CaseIterable { case mapLocal, mapRemote, block, script }
+
+/// Map Remote: matching requests go to `destination` (read-only for agents).
+public struct MapRemotePayload: Codable, Sendable, Hashable {
+    public var destination: String
+    public var preservePath: Bool
+    public var preserveQuery: Bool
+
+    public init(destination: String, preservePath: Bool, preserveQuery: Bool) {
+        self.destination = destination
+        self.preservePath = preservePath
+        self.preserveQuery = preserveQuery
+    }
+}
+
+/// Block List: `action` is "respond" (answer with `status`) or "drop" (close the connection).
+public struct BlockPayload: Codable, Sendable, Hashable {
+    public var action: String
+    public var status: Int
+
+    public init(action: String, status: Int) {
+        self.action = action
+        self.status = status
+    }
+}
 public enum PatternKind: String, Codable, Sendable, CaseIterable { case wildcard, regex }
 public enum RuleAuthor: String, Codable, Sendable { case user, agent }
 
@@ -153,7 +177,11 @@ public struct RuleDTO: Codable, Sendable, Hashable {
     public var patternKind: PatternKind
     public var createdBy: RuleAuthor
     public var mapLocal: MapLocalPayload?
+    public var mapRemote: MapRemotePayload?
+    public var block: BlockPayload?
     public var script: ScriptPayload?
+    /// Imported from an archive and not reviewed by the owner yet: it doesn't run, agents can't change it.
+    public var awaitingReview: Bool?
 
     public init(
         id: String, folder: String, name: String, enabled: Bool, kind: RuleKind, method: String? = nil,
