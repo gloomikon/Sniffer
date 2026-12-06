@@ -44,7 +44,7 @@ Keep these commands up to date: the `verifier` agent reads them.
 
 ## Design
 
-Ещё нет.
+Canvas (draft, на согласовании с владельцем): https://claude.ai/artifact/NP1ykb4pjNMeAvLyACjsni — главное окно, Rules (папки, Map Local, скрипты, MCP), настройка сертификатов, меню-бар. Тёмная тема, Inter + JetBrains Mono в макете (в приложении — SF / SF Mono).
 
 ## Tasks in Notion («прочитай notion»)
 
