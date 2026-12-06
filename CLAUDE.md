@@ -1,6 +1,6 @@
 # CLAUDE.md
 
-Personal macOS app «Sniffer» (not for the App Store, the owner's own Mac only). An HTTP(S) debugging proxy in the spirit of Proxyman (https://proxyman.com): capture traffic from the iOS Simulator, the Mac and later a real iPhone, inspect requests and responses, and change them. Own name, icon and design — no copying of Proxyman's branding. Owner communicates in Russian.
+Own macOS app «Sniffer» (not for the App Store; runs only on the owner's Macs, including the work Mac). Proxy tools such as Charles are allowed at the owner's work; Sniffer replaces a paid Proxyman licence. An HTTP(S) debugging proxy in the spirit of Proxyman (https://proxyman.com): capture traffic from the iOS Simulator, the Mac and later a real iPhone, inspect requests and responses, and change them. Own name, icon and design — no copying of Proxyman's branding. Owner communicates in Russian.
 
 Main use: debugging the owner's own apps (MyApp, Coach, OtherApp, OtherApp, OtherApp) and their backend in `myapp-web`.
 
@@ -36,6 +36,7 @@ Keep these commands up to date: the `verifier` agent reads them.
   1. описать фичи вместе с владельцем: для кого, что делает, экраны, флоу, MVP или потом. Черновик в `docs/features.md` — пройти его с владельцем;
   2. сделать дизайны экранов в Claude Design (Artifact, `quickstart` с `intent: "design"`), показать владельцу, править до «ок»;
   3. ссылку на дизайн записать сюда, в раздел «Design».
+- Рабочий Mac: ничего из трафика не уходит наружу. MCP отдаёт данные модели агента — секреты маскируются по умолчанию. Правила с реальными ответами не коммитить в публичные репозитории.
 - Безопасность: приватный ключ корневого сертификата — только в Keychain. Захваченный трафик (токены, куки) не пишется в общие логи и не уходит из Mac. Изменения системного прокси всегда откатываются.
 - Любые изменения ОС (системный прокси, сертификаты в Keychain/симуляторах) — только по явному действию владельца, с кнопкой «вернуть как было».
 - `security-auditor` обязателен на изменения в TLS, сертификатах, прокси-настройках.
