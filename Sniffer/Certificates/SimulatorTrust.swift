@@ -25,8 +25,8 @@ nonisolated enum SimulatorTrust {
         }
     }
 
-    /// Booted devices plus shut-down ones that already carry our root (so it can be removed).
-    static func devices(rootSHA256: [UInt8]) throws -> [Device] {
+    /// Every available simulator, booted ones first.
+    static func devices() throws -> [Device] {
         let output = try run(["simctl", "list", "-j", "devices"])
         guard let json = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any],
               let runtimes = json["devices"] as? [String: [[String: Any]]] else { return [] }
@@ -38,19 +38,16 @@ nonisolated enum SimulatorTrust {
                       let dataPath = device["dataPath"] as? String,
                       device["isAvailable"] as? Bool ?? true else { continue }
                 let booted = (device["state"] as? String) == "Booted"
-                let item = Device(
+                result.append(Device(
                     id: udid,
                     name: name,
                     runtime: runtimeName(runtime),
                     isBooted: booted,
                     dataPath: dataPath
-                )
-                if booted || isInstalled(rootSHA256: rootSHA256, on: item) {
-                    result.append(item)
-                }
+                ))
             }
         }
-        return result.sorted { ($0.isBooted ? 0 : 1, $0.name) < ($1.isBooted ? 0 : 1, $1.name) }
+        return result.sorted { ($0.isBooted ? 0 : 1, $0.runtime, $0.name) < ($1.isBooted ? 0 : 1, $1.runtime, $1.name) }
     }
 
     /// `com.apple.CoreSimulator.SimRuntime.iOS-27-0` → `iOS 27.0`.

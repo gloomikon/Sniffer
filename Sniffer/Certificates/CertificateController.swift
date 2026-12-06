@@ -19,6 +19,8 @@ final class CertificateController {
     /// Device id (or "mac") of an install/remove in progress.
     private(set) var busy: Set<String> = []
     var lastError: String?
+    /// Only the newest refresh may write its result: an older, slower one would show stale states.
+    private var refreshGeneration = 0
 
     var policy: DecodePolicy {
         didSet {
@@ -78,30 +80,43 @@ final class CertificateController {
         }
     }
 
-    /// Re-reads simulators and trust state (cheap enough to call when the Setup screen appears).
+    /// Re-reads simulators and trust state (cheap enough to call when a certificate window appears).
     func refresh() async {
         guard let authority, let sha = try? authority.rootSHA256, let der = try? authority.rootDER else { return }
+        refreshGeneration += 1
+        let generation = refreshGeneration
         let found = await Task.detached {
-            let devices = (try? SimulatorTrust.devices(rootSHA256: sha)) ?? []
+            let devices = (try? SimulatorTrust.devices()) ?? []
             let installed = Set(devices.filter { SimulatorTrust.isInstalled(rootSHA256: sha, on: $0) }.map(\.id))
             return (devices, installed, MacTrust.isTrusted(certificateDER: der))
         }.value
+        guard generation == refreshGeneration else { return }
         simulators = found.0
         installedSimulators = found.1
         trustedOnMac = found.2
     }
 
     func install(on device: SimulatorTrust.Device) async {
+        await install(on: device, refreshAfter: true)
+    }
+
+    private func install(on device: SimulatorTrust.Device, refreshAfter: Bool) async {
         guard let pem = try? authority?.rootPEM else { return }
-        await perform(device.id) {
+        await perform(device.id, refreshAfter: refreshAfter) {
             try Self.withFreshPEM(pem) { try SimulatorTrust.install(rootPEMFile: $0, on: device) }
         }
     }
 
+    /// Installs on every booted simulator that lacks the certificate; refreshes once at the end.
+    /// `lastError` names every device that failed, not just the last one tried.
     func installOnAllBooted() async {
+        var failures: [String] = []
         for device in simulators where device.isBooted && !installedSimulators.contains(device.id) {
-            await install(on: device)
+            await install(on: device, refreshAfter: false)
+            if let error = lastError { failures.append("\(device.name): \(error)") }
         }
+        await refresh()
+        lastError = failures.isEmpty ? nil : failures.joined(separator: "\n")
     }
 
     func remove(from device: SimulatorTrust.Device) async {
@@ -123,6 +138,14 @@ final class CertificateController {
         await perform("mac") {
             try MacTrust.untrust(pemFile: Self.certificateFile, sha1Hex: sha1)
         }
+    }
+
+    /// Writes the root certificate (public part only, PEM) to a file the user picked.
+    func exportCertificate(to url: URL) throws {
+        guard let pem = try authority?.rootPEM else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [NSLocalizedDescriptionKey: "The certificate isn't ready yet."])
+        }
+        try Data(pem.utf8).write(to: url, options: .atomic)
     }
 
     func decode(host: String) {
@@ -162,7 +185,7 @@ final class CertificateController {
         try work(file)
     }
 
-    private func perform(_ id: String, _ work: @escaping @Sendable () throws -> Void) async {
+    private func perform(_ id: String, refreshAfter: Bool = true, _ work: @escaping @Sendable () throws -> Void) async {
         busy.insert(id)
         defer { busy.remove(id) }
         do {
@@ -171,7 +194,7 @@ final class CertificateController {
         } catch {
             lastError = error.localizedDescription
         }
-        await refresh()
+        if refreshAfter { await refresh() }
     }
 
     private func savePolicy() {

@@ -106,7 +106,7 @@ private extension View {
     }
 }
 
-/// Explanations shared by the toggle, the Setup window and the first-run sheet.
+/// Explanations shared by the toggle and the certificate windows.
 enum SetupCopy {
     static let helperInstall = """
     Sniffer installs a small helper that turns the Mac's system proxy on and off. \
@@ -122,11 +122,6 @@ enum SetupCopy {
     static let simulator = """
     Simulator apps go through the Mac's proxy, but they trust only their own certificate store. \
     Install the certificate once per simulator to decode its HTTPS traffic.
-    """
-
-    static let decoding = """
-    Sniffer decodes HTTPS only for the domains listed here; everything else passes through encrypted. \
-    Excluded domains (Apple services that pin their certificates) are never decoded.
     """
 }
 

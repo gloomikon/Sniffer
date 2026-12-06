@@ -44,7 +44,8 @@ struct MenuBarContent: View {
 
         Button("Open Sniffer") { open(WindowID.main) }
         Button("Rules…") { open(WindowID.rules) }
-        Button("Setup…") { open(WindowID.setup) }
+        Button("SSL Proxying List…") { open(WindowID.sslProxyingList) }
+        Button("Simulator Certificates…") { open(WindowID.simulatorCertificates) }
         SettingsLink { Text("Settings…") }
 
         Divider()
@@ -57,7 +58,7 @@ struct MenuBarContent: View {
     private var proxyItem: some View {
         switch model.systemProxy.state {
         case .needsInstall:
-            Button("Set Up System Proxy…") { open(WindowID.setup) }
+            Button("Install Helper…") { open(WindowID.onboarding) }
         case .checking, .working:
             Text("System Proxy: working…")
         case .failed(let message):
@@ -78,12 +79,15 @@ struct MenuBarContent: View {
     }
 }
 
-/// Menu-bar icon: filled while the system proxy routes traffic through Sniffer.
+/// Menu-bar icon: the hedgehog, filled while the system proxy routes traffic through Sniffer.
 struct MenuBarLabel: View {
     let model: AppModel
 
+    private static let off = HedgehogGlyph.image(filled: false)
+    private static let on = HedgehogGlyph.image(filled: true)
+
     var body: some View {
-        Image(systemName: model.systemProxy.isOn ? "antenna.radiowaves.left.and.right.circle.fill" : "antenna.radiowaves.left.and.right")
+        Image(nsImage: model.systemProxy.isOn ? Self.on : Self.off)
             .accessibilityLabel(model.systemProxy.isOn ? "Sniffer, system proxy on" : "Sniffer")
     }
 }
