@@ -422,6 +422,10 @@ public struct SecretMasker: Sendable {
         if let script = rule.script {
             copy.script = ScriptPayload(source: maskScriptSource(script.source))
         }
+        if var mapRemote = rule.mapRemote {
+            mapRemote.destination = maskURL(mapRemote.destination)
+            copy.mapRemote = mapRemote
+        }
         copy.pattern = maskURL(rule.pattern)
         return copy
     }

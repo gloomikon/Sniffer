@@ -483,6 +483,11 @@ extension ProxyConnectionHandler {
             state = .forwarding(pending)
             sendRuleResponse(response, pending: pending, context: context)
 
+        case .drop(let applied):
+            pending.exchange.appliedRules = applied
+            state = .intercepting(pending)
+            close(context, reason: "Blocked by a rule: connection dropped")
+
         case .forward(let request, let hooks, let applied):
             pending.exchange.appliedRules = applied
             if request != original {

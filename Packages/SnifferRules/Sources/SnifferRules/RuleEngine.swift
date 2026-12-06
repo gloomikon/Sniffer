@@ -3,11 +3,15 @@ import Synchronization
 
 /// Applies the store's enabled rules to traffic. Safe to call from any thread / task.
 ///
-/// Evaluation order: folders by `order`, rules by `order`, enabled only (a disabled folder
-/// disables its rules). Rules are evaluated one by one against the request as rewritten so far:
-/// - a script's `onRequest` may rewrite the request (and evaluation continues) or answer it
-///   (evaluation stops);
-/// - the first matching Map Local answers the request (evaluation stops).
+/// Only enabled rules of enabled folders run, never rules waiting for review after an import.
+/// Kinds run in a fixed order, and within a kind folders by `order`, then rules by `order`:
+/// 1. Block List: the first match answers (403 by default) or drops the connection.
+/// 2. Map Local: the first match answers from its file.
+/// 3. Scripts: each matching `onRequest` may rewrite the request (evaluation continues; later
+///    scripts match against the rewritten request) or answer it (evaluation stops).
+/// 4. Map Remote: the first match sends the (possibly script-changed) request to another server.
+/// Block, Map Local and Map Remote patterns match the request as the client sent it, so they
+/// always use the URLs seen in the traffic list.
 /// Scripts that define `onResponse` are returned in `responseHooks` for `handleResponse`.
 /// A failing or timed-out script never blocks traffic: the request passes through unchanged
 /// and an error goes to the log.
@@ -81,47 +85,84 @@ public final class RuleEngine: Sendable {
 
     public func handleRequest(_ request: RuleRequest) async -> RequestOutcome {
         let snapshot = snapshotProvider()
+        let original = request
         var request = request
         var applied: [String] = []
         var hooks: [String] = []
 
-        for active in snapshot.active where matches(active, request) {
+        // 1. Block List: the first match answers or drops.
+        for active in snapshot.active where active.rule.kind == .block && matches(active, original) {
             let rule = active.rule
-            switch rule.kind {
-            case .mapLocal:
-                let response = mapLocalResponse(active)
-                await sleep(ms: active.rule.mapLocal?.delayMs ?? 0)
-                return .respond(response, applied: applied + [rule.name])
-
-            case .script:
-                guard let host = host(for: active, in: snapshot) else { continue }
-                let load = await host.loadHooks()
-                guard let loaded = load.hooks else {
-                    scriptError(rule, load.error ?? "Script failed to load")
-                    if load.timedOut { recordTimeout(active) }
-                    continue
-                }
-                if loaded.onRequest {
-                    let run = await host.runRequest(request)
-                    if let error = run.error { scriptError(rule, error) }
-                    if run.timedOut { recordTimeout(active) }
-                    await sleep(ms: run.delayMs)
-                    switch run.value {
-                    case .respond(let response):
-                        return .respond(response, applied: applied + [rule.name])
-                    case .forward(let rewritten):
-                        if rewritten != request || run.delayMs > 0 {
-                            applied.append(rule.name)
-                            request = rewritten
-                        }
-                    case nil:
-                        break
-                    }
-                }
-                if loaded.onResponse { hooks.append(rule.id) }
+            let config = rule.block ?? BlockConfig()
+            switch config.action {
+            case .drop:
+                return .drop(applied: [rule.name])
+            case .respond:
+                return .respond(Self.blockResponse(rule, status: config.status), applied: [rule.name])
             }
         }
+
+        // 2. Map Local: the first match answers.
+        for active in snapshot.active where active.rule.kind == .mapLocal && matches(active, original) {
+            let response = mapLocalResponse(active)
+            await sleep(ms: active.rule.mapLocal?.delayMs ?? 0)
+            return .respond(response, applied: [active.rule.name])
+        }
+
+        // 3. Scripts, in order; each sees the request as earlier scripts left it.
+        for active in snapshot.active where active.rule.kind == .script && matches(active, request) {
+            let rule = active.rule
+            guard let host = host(for: active, in: snapshot) else { continue }
+            let load = await host.loadHooks()
+            guard let loaded = load.hooks else {
+                scriptError(rule, load.error ?? "Script failed to load")
+                if load.timedOut { recordTimeout(active) }
+                continue
+            }
+            if loaded.onRequest {
+                let run = await host.runRequest(request)
+                if let error = run.error { scriptError(rule, error) }
+                if run.timedOut { recordTimeout(active) }
+                await sleep(ms: run.delayMs)
+                switch run.value {
+                case .respond(let response):
+                    return .respond(response, applied: applied + [rule.name])
+                case .forward(let rewritten):
+                    if rewritten != request || run.delayMs > 0 {
+                        applied.append(rule.name)
+                        request = rewritten
+                    }
+                case nil:
+                    break
+                }
+            }
+            if loaded.onResponse { hooks.append(rule.id) }
+        }
+
+        // 4. Map Remote: the first rule matching the client's request sends it elsewhere.
+        for active in snapshot.active where active.rule.kind == .mapRemote && matches(active, original) {
+            guard let config = active.rule.mapRemote else { continue }
+            do {
+                request = try MapRemote.apply(config, to: request)
+                applied.append(active.rule.name)
+            } catch {
+                emit(active.rule, .error, "\(error); the request goes to its original server")
+            }
+            break
+        }
         return .forward(request, responseHooks: hooks, applied: applied)
+    }
+
+    static func blockResponse(_ rule: Rule, status: Int) -> RuleResponse {
+        let status = HTTPHeaderCheck.allowedStatus.contains(status) ? status : 403
+        return RuleResponse(
+            status: status,
+            headers: [
+                RuleHeader(name: "Content-Type", value: "text/plain; charset=utf-8"),
+                RuleHeader(name: "X-Sniffer-Blocked", value: "1"),
+            ],
+            body: Data("Blocked by Sniffer rule \"\(rule.name)\".\n".utf8)
+        )
     }
 
     /// Runs `onResponse` of the given rules in order. `request` is the request as forwarded.

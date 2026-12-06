@@ -331,9 +331,9 @@ import Testing
     @Test func syntaxErrorIsLoggedAndSkipped() async throws {
         let f = try Fixture()
         try f.addScript("function onRequest(req) { ", name: "Broken")
-        try f.addMapLocal(name: "After", pattern: "*", body: "fallback")
-        guard case .respond(let res, let applied) = await f.engine.handleRequest(get("https://a.com/x")) else { Issue.record("respond"); return }
-        #expect(res.text == "fallback")
+        try f.addScript("function onRequest(req) { req.headers['x-after'] = '1' }", name: "After")
+        guard case .forward(let req, _, let applied) = await f.engine.handleRequest(get("https://a.com/x")) else { Issue.record("forward"); return }
+        #expect(req.header("x-after") == "1")
         #expect(applied == ["After"])
         #expect(f.logs.errors.contains { $0.ruleName == "Broken" && $0.message.hasPrefix("Load error") })
     }

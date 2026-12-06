@@ -132,6 +132,20 @@ struct DecodingTests {
         }
     }
 
+    @Test func ruleDropsTheConnection() async throws {
+        let rules = FakeInterceptor()
+        try await withTLSHarness(interceptor: rules) { h in
+            let result = try h.curl(["https://localhost:\(h.tlsOriginPort)/drop"], trustSniffer: true)
+            #expect(result.status != 0)
+            let exchange = try await h.waitForExchange {
+                if case .failed = $0.state { return $0.url.hasSuffix("/drop") }
+                return false
+            }
+            #expect(exchange.appliedRules == ["Block"])
+            #expect(exchange.statusCode == nil)
+        }
+    }
+
     @Test func plainHTTPGoesThroughRulesToo() async throws {
         let rules = FakeInterceptor()
         try await withTLSHarness(interceptor: rules) { h in
@@ -164,10 +178,13 @@ struct DecodingTests {
 
 private final class FakeInterceptor: TrafficInterceptor {
     func mightIntercept(method: String, url: String) -> Bool {
-        url.hasSuffix("/mock") || url.hasSuffix("/rewrite")
+        url.hasSuffix("/mock") || url.hasSuffix("/rewrite") || url.hasSuffix("/drop")
     }
 
     func interceptRequest(_ request: InterceptedRequest) async -> RequestDecision {
+        if request.url.hasSuffix("/drop") {
+            return .drop(applied: ["Block"])
+        }
         if request.url.hasSuffix("/mock") {
             return .respond(
                 InterceptedResponse(status: 418, headers: [Header(name: "Content-Type", value: "application/json")], body: Data("{\"mocked\":true}".utf8)),

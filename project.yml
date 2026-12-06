@@ -75,6 +75,24 @@ targets:
         outputFiles:
           - $(DERIVED_FILE_DIR)/HelperBuildInfo.swift
         runOncePerArchitecture: false
+    # Document type for shared rule folders (.snifferrules, a ZIP). Merged into the generated Info.plist.
+    info:
+      path: Sniffer/Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: com.gloomikon.sniffer.rules
+            UTTypeDescription: Sniffer Rules
+            UTTypeConformsTo: [public.zip-archive, public.data]
+            UTTypeTagSpecification:
+              public.filename-extension: [snifferrules]
+              public.mime-type: [application/x-sniffer-rules]
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: Sniffer Rules
+            CFBundleTypeRole: Viewer
+            LSHandlerRank: Owner
+            LSItemContentTypes: [com.gloomikon.sniffer.rules]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.gloomikon.sniffer

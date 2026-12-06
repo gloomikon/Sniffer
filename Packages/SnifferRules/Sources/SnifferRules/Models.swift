@@ -44,9 +44,21 @@ public struct RuleResponse: Sendable, Hashable {
 
 // MARK: - Rule model
 
-public enum RuleKind: String, Codable, Sendable, Hashable {
+public enum RuleKind: String, Codable, Sendable, Hashable, CaseIterable {
     case mapLocal
+    case mapRemote
+    case block
     case script
+
+    /// Short name for lists and menus.
+    public var title: String {
+        switch self {
+        case .mapLocal: "Map Local"
+        case .mapRemote: "Map Remote"
+        case .block: "Block"
+        case .script: "Script"
+        }
+    }
 }
 
 public enum PatternKind: String, Codable, Sendable, Hashable {
@@ -94,6 +106,102 @@ public struct MapLocalConfig: Codable, Sendable, Hashable {
     }
 }
 
+/// Map Remote: send matching requests to another server. Components given in `destination`
+/// replace the request's; the rest are kept.
+///
+/// - scheme: from `destination` when given (`http://localhost:3000`), else the request's.
+/// - host: always from `destination`.
+/// - port: `destination`'s explicit port; else the default port of the resulting scheme when
+///   the scheme or host changed; else the request's port.
+/// - path: `preservePath` on (default): `destination`'s path is a prefix and the request's path
+///   follows it (`http://localhost:3000/api` + `/v1/me` = `/api/v1/me`). Off: `destination`'s path
+///   replaces it (`/` when empty).
+/// - query: `preserveQuery` on (default): `destination`'s query items, then the request's. Off:
+///   only `destination`'s query.
+/// The `Host` header follows the new host and port.
+public struct MapRemoteConfig: Codable, Sendable, Hashable {
+    public var destination: String
+    public var preservePath: Bool
+    public var preserveQuery: Bool
+
+    public init(destination: String, preservePath: Bool = true, preserveQuery: Bool = true) {
+        self.destination = destination
+        self.preservePath = preservePath
+        self.preserveQuery = preserveQuery
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case destination, preservePath, preserveQuery
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        destination = try c.decodeIfPresent(String.self, forKey: .destination) ?? ""
+        preservePath = try c.decodeIfPresent(Bool.self, forKey: .preservePath) ?? true
+        preserveQuery = try c.decodeIfPresent(Bool.self, forKey: .preserveQuery) ?? true
+    }
+}
+
+public enum BlockAction: String, Codable, Sendable, Hashable, CaseIterable {
+    /// Answer locally with `status` (403 by default) and a short text body.
+    case respond
+    /// Close the client connection without an answer.
+    case drop
+}
+
+/// Block List: matching requests never reach the server.
+public struct BlockConfig: Codable, Sendable, Hashable {
+    public var action: BlockAction
+    /// Status for `.respond`.
+    public var status: Int
+
+    public init(action: BlockAction = .respond, status: Int = 403) {
+        self.action = action
+        self.status = status
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case action, status
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        action = try c.decodeIfPresent(BlockAction.self, forKey: .action) ?? .respond
+        status = try c.decodeIfPresent(Int.self, forKey: .status) ?? 403
+    }
+}
+
+/// Set on rules that came from a `.snifferrules` archive until the owner reviews them.
+/// A rule with this set never runs, whatever its `enabled` says.
+public struct RuleImportInfo: Codable, Sendable, Hashable {
+    public var date: Date
+    /// Archive file name it came from.
+    public var source: String
+    /// Whether the rule was on in the archive (preselected in the review).
+    public var enabledInArchive: Bool
+
+    public init(date: Date = Date(), source: String, enabledInArchive: Bool) {
+        self.date = date
+        self.source = source
+        self.enabledInArchive = enabledInArchive
+    }
+}
+
+/// Set on a folder made by importing an archive.
+public struct FolderImportInfo: Codable, Sendable, Hashable {
+    public var date: Date
+    /// Archive file name.
+    public var source: String
+    /// The folder's ID on the Mac that exported it: a later archive of the same folder can replace this one.
+    public var sourceFolderID: String
+
+    public init(date: Date = Date(), source: String, sourceFolderID: String) {
+        self.date = date
+        self.source = source
+        self.sourceFolderID = sourceFolderID
+    }
+}
+
 /// Script: a JavaScript file next to the rule, with `onRequest` / `onResponse` hooks.
 public struct ScriptConfig: Codable, Sendable, Hashable {
     /// `.js` file name relative to the folder directory.
@@ -117,7 +225,11 @@ public struct Rule: Codable, Sendable, Hashable, Identifiable {
     public var createdBy: RuleCreator
     public var createdAt: Date
     public var mapLocal: MapLocalConfig?
+    public var mapRemote: MapRemoteConfig?
+    public var block: BlockConfig?
     public var script: ScriptConfig?
+    /// Came from an archive and not reviewed yet: never runs.
+    public var imported: RuleImportInfo?
 
     public init(
         id: String = UUID().uuidString,
@@ -131,7 +243,10 @@ public struct Rule: Codable, Sendable, Hashable, Identifiable {
         createdBy: RuleCreator = .user,
         createdAt: Date = Date(),
         mapLocal: MapLocalConfig? = nil,
-        script: ScriptConfig? = nil
+        mapRemote: MapRemoteConfig? = nil,
+        block: BlockConfig? = nil,
+        script: ScriptConfig? = nil,
+        imported: RuleImportInfo? = nil
     ) {
         self.id = id
         self.name = name
@@ -144,11 +259,14 @@ public struct Rule: Codable, Sendable, Hashable, Identifiable {
         self.createdBy = createdBy
         self.createdAt = createdAt
         self.mapLocal = mapLocal
+        self.mapRemote = mapRemote
+        self.block = block
         self.script = script
+        self.imported = imported
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, enabled, order, kind, method, pattern, patternKind, createdBy, createdAt, mapLocal, script
+        case id, name, enabled, order, kind, method, pattern, patternKind, createdBy, createdAt, mapLocal, mapRemote, block, script, imported
     }
 
     /// Lenient decoding so hand-written files only need `id`, `kind` and `pattern`.
@@ -166,7 +284,10 @@ public struct Rule: Codable, Sendable, Hashable, Identifiable {
         createdBy = try c.decodeIfPresent(RuleCreator.self, forKey: .createdBy) ?? .user
         createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date(timeIntervalSince1970: 0)
         mapLocal = try c.decodeIfPresent(MapLocalConfig.self, forKey: .mapLocal)
+        mapRemote = try c.decodeIfPresent(MapRemoteConfig.self, forKey: .mapRemote)
+        block = try c.decodeIfPresent(BlockConfig.self, forKey: .block)
         script = try c.decodeIfPresent(ScriptConfig.self, forKey: .script)
+        imported = try c.decodeIfPresent(RuleImportInfo.self, forKey: .imported)
     }
 
     /// The file holding this rule's content (map-local body or script source), relative to its folder.
@@ -174,8 +295,12 @@ public struct Rule: Codable, Sendable, Hashable, Identifiable {
         switch kind {
         case .mapLocal: mapLocal?.bodyFile
         case .script: script?.file
+        case .mapRemote, .block: nil
         }
     }
+
+    /// Needs the owner's review before it may run.
+    public var needsReview: Bool { imported != nil }
 }
 
 public struct RuleFolder: Codable, Sendable, Hashable, Identifiable {
@@ -183,16 +308,23 @@ public struct RuleFolder: Codable, Sendable, Hashable, Identifiable {
     public var name: String
     public var enabled: Bool
     public var order: Int
+    /// Where the folder came from, when it was imported. Rules carry their own review flag.
+    public var imported: FolderImportInfo?
     /// Sorted by `order`. Not stored in `folder.json`: each rule has its own file.
     public var rules: [Rule]
 
-    public init(id: String = UUID().uuidString, name: String, enabled: Bool = true, order: Int = 0, rules: [Rule] = []) {
+    public init(id: String = UUID().uuidString, name: String, enabled: Bool = true, order: Int = 0,
+                imported: FolderImportInfo? = nil, rules: [Rule] = []) {
         self.id = id
         self.name = name
         self.enabled = enabled
         self.order = order
+        self.imported = imported
         self.rules = rules
     }
+
+    /// Rules still waiting for review after an import.
+    public var rulesNeedingReview: [Rule] { rules.filter(\.needsReview) }
 }
 
 // MARK: - Logs
@@ -228,10 +360,12 @@ public enum RequestOutcome: Sendable, Hashable {
     case forward(RuleRequest, responseHooks: [String], applied: [String])
     /// Answer the client without contacting the server.
     case respond(RuleResponse, applied: [String])
+    /// Close the client connection without an answer (Block List, "drop").
+    case drop(applied: [String])
 
     public var applied: [String] {
         switch self {
-        case .forward(_, _, let applied), .respond(_, let applied): applied
+        case .forward(_, _, let applied), .respond(_, let applied), .drop(let applied): applied
         }
     }
 }

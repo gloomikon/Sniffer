@@ -149,6 +149,9 @@ nonisolated struct AppControlHandler: ControlHandler {
         case .toggleRule:
             let p: ToggleRuleParams = try decode(params)
             let store = try await ruleStore()
+            if let rule = store.snapshot.rule(id: p.id), rule.needsReview {
+                throw ControlError.refused("\"\(rule.name)\" was imported from an archive and waits for the owner's review in Sniffer's Rules window.")
+            }
             if p.enabled {
                 let rule = try Self.agentRule(p.id, in: store)
                 guard await bridge.agentMayEnableRules else {
@@ -232,6 +235,8 @@ nonisolated struct AppControlHandler: ControlHandler {
                 throw ControlError.invalidParams("\"status\", \"headers\" and \"body\" are for Map Local rules; change the script source instead.")
             }
             if let source = p.source { content = Data(source.utf8); behaviourChanged = true }
+        case .mapRemote, .block:
+            throw ControlError.refused("Agents can't change \(rule.kind.title) rules; ask the owner to edit \"\(rule.name)\" in Sniffer.")
         }
         if behaviourChanged, rule.enabled, await !bridge.agentMayEnableRules {
             rule.enabled = false
@@ -258,6 +263,9 @@ nonisolated struct AppControlHandler: ControlHandler {
         guard let rule = store.snapshot.rule(id: id) else { throw ControlError.notFound("No rule \(id).") }
         guard rule.createdBy == .agent else {
             throw ControlError.refused("\"\(rule.name)\" was made by the owner; agents can read it but not change it.")
+        }
+        guard !rule.needsReview else {
+            throw ControlError.refused("\"\(rule.name)\" was imported from an archive and waits for the owner's review.")
         }
         return rule
     }
@@ -291,7 +299,7 @@ nonisolated struct AppControlHandler: ControlHandler {
             folder: folder.name,
             name: rule.name,
             enabled: rule.enabled && folder.enabled,
-            kind: rule.kind == .mapLocal ? .mapLocal : .script,
+            kind: Self.kind(rule.kind),
             method: rule.method,
             pattern: rule.pattern,
             patternKind: rule.patternKind == .regex ? .regex : .wildcard,
@@ -307,8 +315,25 @@ nonisolated struct AppControlHandler: ControlHandler {
             )
         case .script:
             dto.script = ScriptPayload(source: content)
+        case .mapRemote:
+            let config = rule.mapRemote ?? MapRemoteConfig(destination: "")
+            dto.mapRemote = MapRemotePayload(destination: config.destination, preservePath: config.preservePath,
+                                             preserveQuery: config.preserveQuery)
+        case .block:
+            let config = rule.block ?? BlockConfig()
+            dto.block = BlockPayload(action: config.action.rawValue, status: config.status)
         }
+        if rule.needsReview { dto.awaitingReview = true }
         return masker?.mask(dto) ?? dto
+    }
+
+    private static func kind(_ kind: SnifferRules.RuleKind) -> SnifferControl.RuleKind {
+        switch kind {
+        case .mapLocal: .mapLocal
+        case .mapRemote: .mapRemote
+        case .block: .block
+        case .script: .script
+        }
     }
 
     // MARK: Traffic
