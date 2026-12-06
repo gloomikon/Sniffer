@@ -118,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var quitting = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        DockIcon.apply(model.settings.dockIcon)
         Task { await model.start() }
     }
 

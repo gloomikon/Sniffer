@@ -10,16 +10,9 @@ struct SystemProxyToggle: View {
 
     private var proxy: SystemProxyController { model.systemProxy }
 
-    private var isBusy: Bool {
-        proxy.state == .working || proxy.state == .checking
-    }
 
     var body: some View {
         HStack(spacing: 6) {
-            if isBusy {
-                ProgressView().controlSize(.small)
-                    .accessibilityLabel("Working")
-            }
             if case .failed(let message) = proxy.state {
                 Button {
                     showingError = true
@@ -37,16 +30,17 @@ struct SystemProxyToggle: View {
                     }
                 }
             }
-            Toggle(isOn: Binding(get: { proxy.isOn }, set: { _ in flip() })) {
+            Toggle(isOn: Binding(get: { proxy.showsOn }, set: { _ in flip() })) {
                 Text("System Proxy")
             }
             .toggleStyle(.switch)
             .controlSize(.small)
             .labelsHidden(!showsLabel)
-            .disabled(isBusy || !model.capture.isListening)
+            // Not disabled while a flip is applied: dimming the switch for a split second reads as flicker.
+            .disabled(proxy.state == .checking || proxy.state == .working || !model.capture.isListening)
             .help(helpText)
             .accessibilityLabel("System Proxy")
-            .accessibilityValue(proxy.isOn ? "On" : "Off")
+            .accessibilityValue(proxy.showsOn ? "On" : "Off")
             .accessibilityHint(helpText)
         }
         .alert("Install the proxy helper?", isPresented: $confirmingInstall) {
@@ -69,6 +63,7 @@ struct SystemProxyToggle: View {
     }
 
     private func flip() {
+        guard proxy.pendingOn == nil else { return }
         if proxy.state == .needsInstall {
             confirmingInstall = true
             return

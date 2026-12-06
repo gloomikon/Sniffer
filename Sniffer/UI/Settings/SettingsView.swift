@@ -8,7 +8,7 @@ struct SettingsView: View {
         TabView {
             Tab("General", systemImage: "gearshape") {
                 GeneralSettings(model: model)
-                    .frame(height: 230)
+                    .frame(height: 380)
             }
             Tab("Agent", systemImage: "sparkles") {
                 AgentSettings(model: model)
@@ -65,6 +65,12 @@ private struct GeneralSettings: View {
                 case .failed(let message):
                     Text(message).font(.callout).foregroundStyle(.red)
                 }
+            }
+            Section("App icon (trial)") {
+                IconPicker(selection: Bindable(model.settings).dockIcon)
+                Text("Changes the Dock icon while Sniffer runs.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -157,6 +163,33 @@ private struct AgentSettings: View {
             }
         }
         .formStyle(.grouped)
+    }
+}
+
+private struct IconPicker: View {
+    @Binding var selection: String
+
+    var body: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.fixed(62), spacing: 6), count: 7), spacing: 6) {
+            ForEach(DockIcon.choices, id: \.self) { name in
+                Button {
+                    selection = name
+                    DockIcon.apply(name)
+                } label: {
+                    Image(nsImage: DockIcon.image(name) ?? NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath))
+                        .resizable()
+                        .frame(width: 56, height: 56)
+                        .padding(3)
+                        .background(
+                            RoundedRectangle(cornerRadius: 12)
+                                .strokeBorder(selection == name ? Color.accentColor : .clear, lineWidth: 2)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(name.isEmpty ? "Default" : name)
+                .accessibilityLabel(name.isEmpty ? "Default icon" : "\(name) icon")
+            }
+        }
     }
 }
 
