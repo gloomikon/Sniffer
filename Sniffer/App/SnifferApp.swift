@@ -192,34 +192,11 @@ private struct ToolsCommands: Commands {
         CommandMenu("Tools") {
             OpenWindowButton(title: "SSL Proxying List…", id: WindowID.sslProxyingList)
             Divider()
-            RulesButton(title: "Map Local…", kind: .mapLocal, model: model, router: router)
-            RulesButton(title: "Scripting…", kind: .script, model: model, router: router)
-            RulesButton(title: "Rules…", kind: nil, model: model, router: router)
+            RulesToolsMenuItems(model: model)
         }
     }
 }
 
-/// Opens the Rules window; for a kind, jumps to the first rule of that kind unless one is already selected.
-private struct RulesButton: View {
-    let title: String
-    let kind: RuleKind?
-    let model: AppModel
-    let router: AppRouter
-    @Environment(\.openWindow) private var openWindow
-
-    var body: some View {
-        Button(title) {
-            if let kind {
-                let current = router.selectedRuleID.flatMap { model.rules.rule(id: $0) }
-                if current?.kind != kind,
-                   let first = model.rules.folders.lazy.flatMap(\.rules).first(where: { $0.kind == kind }) {
-                    router.selectedRuleID = first.id
-                }
-            }
-            openWindow(id: WindowID.rules)
-        }
-    }
-}
 
 private struct OpenWindowButton: View {
     let title: String
