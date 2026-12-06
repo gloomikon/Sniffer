@@ -29,7 +29,12 @@ let package = Package(
         ),
         .testTarget(
             name: "SnifferCoreTests",
-            dependencies: ["SnifferCore"]
+            dependencies: [
+                "SnifferCore",
+                .product(name: "NIOCore", package: "swift-nio"),
+                .product(name: "NIOPosix", package: "swift-nio"),
+                .product(name: "NIOHTTP1", package: "swift-nio"),
+            ]
         ),
     ]
 )
