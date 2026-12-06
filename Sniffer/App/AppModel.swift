@@ -87,7 +87,8 @@ final class AppModel {
         let policy = certificates.policy
         capture.setInterception {
             $0.authority = authority
-            $0.shouldDecode = { policy.shouldDecode($0) }
+            // Hosts, client apps and exclusions; a CONNECT waits briefly for its client only when apps are listed.
+            $0.apply(policy)
         }
     }
 }
