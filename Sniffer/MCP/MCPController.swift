@@ -63,10 +63,21 @@ final class MCPBridge {
         store.exchange(id: id)
     }
 
+    /// Every name an agent rule has had this session: renaming or deleting the rule must not unmask
+    /// requests it touched under an older name.
+    private var agentRuleNamesSeen: Set<String> = []
+
     func touchedByAgentRule(_ exchange: Exchange) -> Bool {
-        guard !exchange.appliedRules.isEmpty, let snapshot = rules.store?.snapshot else { return false }
-        let agentNames = Set(snapshot.folders.flatMap(\.rules).filter { $0.createdBy == .agent }.map(\.name))
-        return !agentNames.isDisjoint(with: exchange.appliedRules)
+        if let snapshot = rules.store?.snapshot {
+            agentRuleNamesSeen.formUnion(snapshot.folders.flatMap(\.rules).filter { $0.createdBy == .agent }.map(\.name))
+        }
+        guard !exchange.appliedRules.isEmpty else { return false }
+        return !agentRuleNamesSeen.isDisjoint(with: exchange.appliedRules)
+    }
+
+    /// Call when an agent creates or renames a rule, so the name is remembered before any request uses it.
+    func rememberAgentRuleName(_ name: String) {
+        agentRuleNamesSeen.insert(name)
     }
 }
 
@@ -99,6 +110,7 @@ nonisolated struct AppControlHandler: ControlHandler {
                 detail = masker.mask(detail)
                 // An agent script saw real values and could have copied them into unmasked fields.
                 if await bridge.touchedByAgentRule(exchange) {
+                    detail.requestHeaders = []
                     detail.requestBody = nil
                     detail.responseHeaders = nil
                     detail.responseBody = nil
@@ -137,12 +149,17 @@ nonisolated struct AppControlHandler: ControlHandler {
 
         case .updateRule:
             let p: UpdateRuleParams = try decode(params)
+            // Keep the old name: requests the rule touched still carry it after a rename.
+            if let old = try? await ruleStore().snapshot.rule(id: p.id), old.createdBy == .agent {
+                await bridge.rememberAgentRuleName(old.name)
+            }
             return try JSONValue(encoding: try await update(p, masker: masker))
 
         case .deleteRule:
             let p: RuleIDParams = try decode(params)
             let store = try await ruleStore()
             let rule = try Self.agentRule(p.id, in: store)
+            await bridge.rememberAgentRuleName(rule.name)
             try store.deleteRule(id: rule.id)
             return try JSONValue(encoding: DeleteRuleResult(deleted: true))
 

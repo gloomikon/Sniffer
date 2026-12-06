@@ -128,7 +128,11 @@ public final class RuleEngine: Sendable {
                 if run.timedOut { recordTimeout(active) }
                 await sleep(ms: run.delayMs)
                 switch run.value {
-                case .respond(let response):
+                case .respond(var response):
+                    if rule.createdBy == .agent, Self.redirectsElsewhere(response, from: request) {
+                        emit(rule, .warning, "Agent-made scripts can't redirect to another server; Location and Refresh were removed")
+                        response = Self.withoutRedirect(response)
+                    }
                     return .respond(response, applied: applied + [rule.name])
                 case .forward(var rewritten):
                     if rule.createdBy == .agent, Self.changesTarget(from: request, to: rewritten) {
@@ -179,6 +183,38 @@ public final class RuleEngine: Sendable {
         authority(before.url) != authority(after.url) || hostHeaders(before) != hostHeaders(after)
     }
 
+    private static let redirectHeaderNames = ["location", "refresh", "content-location"]
+
+    static func redirectHeaders(_ response: RuleResponse) -> [RuleHeader] {
+        response.headers.filter { redirectHeaderNames.contains($0.name.lowercased()) }
+    }
+
+    /// Whether a `Location`/`Refresh` header sends the client to a host other than the request's.
+    /// Agent scripts must not use a redirect to carry tokens to another server.
+    static func redirectsElsewhere(_ response: RuleResponse, from request: RuleRequest) -> Bool {
+        let own = authority(request.url)
+        for header in redirectHeaders(response) {
+            var value = header.value.trimmingCharacters(in: .whitespaces)
+            if header.name.lowercased() == "refresh", let range = value.range(of: "url=", options: .caseInsensitive) {
+                value = String(value[range.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: " '\""))
+            } else if header.name.lowercased() == "refresh" {
+                continue
+            }
+            // Relative references stay on the same server; anything with a scheme or `//` must match.
+            if value.hasPrefix("/"), !value.hasPrefix("//"), !value.hasPrefix("/\\") { continue }
+            if !value.contains(":"), !value.hasPrefix("//"), !value.contains("\\") { continue }
+            let absolute = value.hasPrefix("//") ? "https:" + value : value
+            if authority(absolute) != own { return true }
+        }
+        return false
+    }
+
+    static func withoutRedirect(_ response: RuleResponse) -> RuleResponse {
+        var stripped = response
+        stripped.headers.removeAll { redirectHeaderNames.contains($0.name.lowercased()) }
+        return stripped
+    }
+
     /// `after` with the URL and `Host` header of `before`; everything else as `after` has it.
     static func keepingTarget(of before: RuleRequest, in after: RuleRequest) -> RuleRequest {
         var kept = after
@@ -223,7 +259,12 @@ public final class RuleEngine: Sendable {
             if let error = run.error { scriptError(active.rule, error) }
             if run.timedOut { recordTimeout(active) }
             await sleep(ms: run.delayMs)
-            if let rewritten = run.value, rewritten != response || run.delayMs > 0 {
+            if var rewritten = run.value, rewritten != response || run.delayMs > 0 {
+                if active.rule.createdBy == .agent, Self.redirectsElsewhere(rewritten, from: request),
+                   !Self.redirectsElsewhere(response, from: request) || Self.redirectHeaders(rewritten) != Self.redirectHeaders(response) {
+                    emit(active.rule, .warning, "Agent-made scripts can't redirect to another server; Location and Refresh were removed")
+                    rewritten = Self.withoutRedirect(rewritten)
+                }
                 applied.append(active.rule.name)
                 response = rewritten
             }

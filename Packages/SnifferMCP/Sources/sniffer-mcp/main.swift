@@ -19,7 +19,7 @@ let outputLock = NSLock()
     try? FileHandle.standardError.write(contentsOf: Data("sniffer-mcp: \(message)\n".utf8))
 }
 
-let executable = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+let executable = (Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])).resolvingSymlinksInPath()
 let socketPath = ProcessInfo.processInfo.environment["SNIFFER_CONTROL_SOCKET"]
     ?? ControlPaths.socketPathForEnclosingApp(executable: executable)
 let server = MCPServer(client: ControlClient(socketPath: socketPath), log: logLine)
