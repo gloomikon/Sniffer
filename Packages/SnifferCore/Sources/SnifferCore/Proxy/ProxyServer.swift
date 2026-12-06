@@ -26,19 +26,48 @@ public final class ProxyServer: Sendable {
     public struct Interception: Sendable {
         /// Signs leaf certificates. Without it every CONNECT stays an opaque tunnel.
         public var authority: CertificateAuthority?
-        /// Hosts whose HTTPS is decoded (the rest are tunnelled untouched).
-        public var shouldDecode: @Sendable (String) -> Bool
+        /// Whether a CONNECT to `host` from `client` is decoded (the rest are tunnelled untouched). `client` is
+        /// nil when it is unknown: resolution is off, failed, or took longer than `clientWaitLimit`.
+        public var shouldDecode: @Sendable (_ host: String, _ client: Client?) -> Bool
+        /// Whether the decision for `host` may depend on the client. Only then does a CONNECT wait for the
+        /// client to be resolved; otherwise it is decided at once with whatever client is already known.
+        public var decisionDependsOnClient: @Sendable (_ host: String) -> Bool
+        /// The longest a CONNECT waits for its client before deciding without it.
+        public var clientWaitLimit: TimeAmount
         /// Rules (Map Local, scripts). Nil: traffic passes unchanged.
         public var interceptor: (any TrafficInterceptor)?
 
+        public static let defaultClientWaitLimit = TimeAmount.milliseconds(150)
+
         public init(
             authority: CertificateAuthority? = nil,
-            shouldDecode: @escaping @Sendable (String) -> Bool = { _ in false },
+            shouldDecode: @escaping @Sendable (_ host: String, _ client: Client?) -> Bool = { _, _ in false },
+            decisionDependsOnClient: @escaping @Sendable (_ host: String) -> Bool = { _ in false },
+            clientWaitLimit: TimeAmount = Interception.defaultClientWaitLimit,
             interceptor: (any TrafficInterceptor)? = nil
         ) {
             self.authority = authority
             self.shouldDecode = shouldDecode
+            self.decisionDependsOnClient = decisionDependsOnClient
+            self.clientWaitLimit = clientWaitLimit
             self.interceptor = interceptor
+        }
+
+        /// Decides by `policy`: hosts, apps, exclusions.
+        public static func policy(
+            _ policy: DecodePolicy,
+            authority: CertificateAuthority?,
+            interceptor: (any TrafficInterceptor)? = nil
+        ) -> Interception {
+            var value = Interception(authority: authority, interceptor: interceptor)
+            value.apply(policy)
+            return value
+        }
+
+        /// Replaces the decode decision with `policy`'s; keeps the authority and the rules.
+        public mutating func apply(_ policy: DecodePolicy) {
+            shouldDecode = { policy.shouldDecode(host: $0, client: $1) }
+            decisionDependsOnClient = { policy.decisionDependsOnClient(host: $0) }
         }
     }
 
@@ -64,17 +93,28 @@ public final class ProxyServer: Sendable {
         interception.withLock { change(&$0) }
     }
 
-    /// Finds the process behind a connection (off the event loop). Nil when resolution is off.
-    func resolveClient(sourcePort: Int, completion: @escaping @Sendable (Client?) -> Void) {
-        guard let clientResolver, let proxyPort = boundPort else { return }
+    /// Finds the process behind a connection (off the event loop). Returns false, without calling
+    /// `completion`, when resolution is off.
+    @discardableResult
+    func resolveClient(sourcePort: Int, completion: @escaping @Sendable (Client?) -> Void) -> Bool {
+        guard let clientResolver, let proxyPort = boundPort else { return false }
         clientResolver.resolve(sourcePort: sourcePort, proxyPort: proxyPort, completion: completion)
+        return true
     }
 
-    /// The CA to decode `host` with, or nil to tunnel it.
-    func decodingAuthority(for host: String) -> CertificateAuthority? {
+    /// The CA to decode `host` from `client` with, or nil to tunnel it.
+    func decodingAuthority(for host: String, client: Client?) -> CertificateAuthority? {
         interception.withLock { value in
-            guard let authority = value.authority, value.shouldDecode(host) else { return nil }
+            guard let authority = value.authority, value.shouldDecode(host, client) else { return nil }
             return authority
+        }
+    }
+
+    /// How long a CONNECT to `host` should wait for its client before deciding, or nil to decide now.
+    func clientWait(for host: String) -> TimeAmount? {
+        interception.withLock { value in
+            guard value.authority != nil, value.decisionDependsOnClient(host) else { return nil }
+            return value.clientWaitLimit
         }
     }
 
