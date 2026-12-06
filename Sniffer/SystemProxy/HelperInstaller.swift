@@ -29,6 +29,16 @@ enum HelperInstallerError: Error, LocalizedError, Equatable {
 enum HelperInstaller {
     // MARK: - Running
 
+    /// False for Debug builds and builds without the hardened runtime: the helper refuses them, so the UI
+    /// says "Run make install" up front instead of failing after a click.
+    static let canInstall: Bool = {
+        #if DEBUG
+        false
+        #else
+        (try? currentAppIsHardened()) ?? false
+        #endif
+    }()
+
     /// Installs or updates the helper: copies it out of the bundle, pins this exact app build (identifier + cdhash)
     /// as the only allowed caller and (re)loads the launch daemon. Shows one admin prompt.
     @MainActor

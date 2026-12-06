@@ -321,7 +321,7 @@ private struct TunnelState: View {
                 }
             } actions: {
                 HStack {
-                    Button("Open Setup…") { openWindow(id: WindowID.setup) }
+                    Button("Install Certificate…") { openWindow(id: WindowID.simulatorCertificates) }
                     if actions.isDecodedByList(exchange.host) {
                         Button("Stop Decoding \(exchange.host)") { actions.stopDecoding(host: exchange.host) }
                     }

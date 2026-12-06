@@ -8,7 +8,7 @@ struct SettingsView: View {
         TabView {
             Tab("General", systemImage: "gearshape") {
                 GeneralSettings(model: model)
-                    .frame(height: 230)
+                    .frame(height: 330)
             }
             Tab("Agent", systemImage: "sparkles") {
                 AgentSettings(model: model)
@@ -29,7 +29,15 @@ private struct GeneralSettings: View {
     }
 
     var body: some View {
+        @Bindable var settings = model.settings
         Form {
+            Section {
+                Toggle(isOn: $settings.autoOverrideSystemProxy) {
+                    Text("Automatically override system proxy when Sniffer starts")
+                    Text(systemProxyNote)
+                }
+                .disabled(model.systemProxy.state == .needsInstall && !settings.autoOverrideSystemProxy)
+            }
             Section {
                 LabeledContent("Proxy port") {
                     HStack {
@@ -69,6 +77,15 @@ private struct GeneralSettings: View {
         }
         .formStyle(.grouped)
         .onAppear { portText = String(model.settings.port) }
+    }
+
+    private var systemProxyNote: String {
+        if model.systemProxy.state == .needsInstall {
+            return HelperInstaller.canInstall
+                ? "Needs the proxy helper: Help → Welcome to Sniffer installs it."
+                : "Needs the installed app: run make install."
+        }
+        return "Your previous proxy settings come back when Sniffer quits."
     }
 
     private func apply() {
