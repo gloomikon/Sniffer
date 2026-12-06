@@ -42,15 +42,19 @@ A Map Local rule:
 }
 ```
 
-By hand, only `id`, `kind` and `pattern` are required; `headers` may also be an object (`{"Content-Type": "application/json"}`). A script rule has `"kind": "script"` and `"script": { "file": "name.js" }`. Body and script paths must stay inside the folder.
+By hand, only `id`, `kind` and `pattern` are required; `headers` may also be an object (`{"Content-Type": "application/json"}`). A script rule has `"kind": "script"` and `"script": { "file": "name.js" }`.
+
+Body and script paths must stay inside the folder, must not contain a component starting with `.`, and must not name a rule file (`*.rule.json`) or `folder.json`. Script files end in `.js`; body files end in one of `.json .js .txt .html .htm .xml .csv .plist .yaml .yml .png .jpg .jpeg .gif .webp .svg .pdf .mp4 .mp3 .bin`. Map Local status must be 200–599; header names must be HTTP tokens and values must not contain CR, LF or NUL. A body file is read without following symlinks, must be a regular file of at most 50 MB, and is cached until its size or modification time changes.
 
 ## Matching
 
-- **Wildcard** (default): `*` matches any run of characters including `/`, `?` matches one character, `\` escapes the next one.
+- **Wildcard** (default): `*` matches any run of characters, `?` matches one character, `\` escapes the next one.
+  - In the path and query `*` and `?` match anything, including `/`. In the scheme and host they never match `/` or `?`: `*.x.com` matches `cdn.x.com` but not `evil.com/a.x.com`. A pattern with only a host that ends in `*` (`*`, `https://*`, `api.x.com*`) matches any rest of the URL.
   - No scheme (`api.x.com/v1/*`) → matches http and https. With a scheme (`https://api.x.com/*`) → only that scheme.
-  - No query → matches URLs with any query or none. A pattern has a query when a `?` is followed later by `=` (`api.x.com/search?q=*`); that `?` is the literal separator.
-  - Scheme and host are case-insensitive, the path is not. Default ports (`:80`, `:443`) and the fragment are ignored. The whole URL must match.
-- **Regex**: an `NSRegularExpression` searched in the full URL as sent (use `^` and `$` to anchor).
+  - No query → matches URLs with any query or none. A `?` is the literal query separator when the next `=` after it comes before any `/` (`api.x.com/search?q=*`, `api.x.com?a=1`); in `api.x.com/v?/items` it is a wildcard.
+  - Scheme and host are case-insensitive, the path is not. Default ports (`:80` for http, `:443` for https; both when the pattern has no scheme) are ignored in the URL and in the pattern. The fragment is ignored. The whole URL must match.
+- **Regex**: an `NSRegularExpression` searched in the full URL as sent (use `^` and `$` to anchor). Patterns with nested repetition (`(a+)+`, `(\w+/)*`) are rejected.
+- Matching is time-bounded: only the first 8 KB of a URL are matched, and a pattern that takes longer than 50 ms is stopped, counts as no match, and is reported once in the log.
 - **Method** (optional): case-insensitive; empty or `*` = any.
 
 Order: folders by `order`, then rules by `order`. A disabled folder switches off all its rules. Rules are evaluated one after another against the request as rewritten so far:
@@ -83,7 +87,9 @@ Hooks are synchronous: `async` functions and promises are not supported.
 | `req.json()` | parsed body, or `null` |
 | `req.setJSON(obj)` | `body = JSON.stringify(obj)`, and `content-type: application/json` if there is no content type |
 
-Return nothing to forward the (possibly changed) request. Return a response object to answer without contacting the server:
+Header names a script sets must be HTTP tokens and values must not contain CR, LF or NUL; other headers are dropped with a warning in the log.
+
+Return nothing to forward the (possibly changed) request. Return a response object to answer without contacting the server (status 200–599):
 
 ```js
 return { status: 401, headers: { "x-reason": "mock" }, json: { error: "nope" } };  // json → body + content-type
@@ -96,7 +102,7 @@ return { status: 200, body: "plain text" };
 
 ### `ctx`
 
-- `ctx.state` — a plain object kept between calls of this rule (e.g. “first PATCH already seen”). It survives edits of the script file and app-internal context restarts; the app's **Reset state** button clears it. It must be JSON-serializable (functions and class instances are dropped). State is in memory only: quitting the app clears it.
+- `ctx.state` — a plain object kept between calls of this rule (e.g. “first PATCH already seen”). It survives edits of the script file, renames, disabling the rule and app-internal context restarts; deleting the rule or the app's **Reset state** button clears it (a call running during the reset cannot write its old state back). It must be JSON-serializable (functions and class instances are dropped) and at most 1 MB serialized: a larger state is not saved (error in the log, the previous state stays). State is in memory only: quitting the app clears it.
 - `ctx.rule` — `{ id, name }`.
 
 ### Helpers
@@ -111,13 +117,16 @@ return { status: 200, body: "plain text" };
 | `now()` | Unix time in seconds |
 | `uuid()` | random UUID, lowercase |
 | `delay(ms)` | delays this request / response by `ms` (summed if called twice; max 120 s). The delay is applied after the hook returns, it does not block the script |
-| `console.log / info / warn / error(...)` | goes to the app's log pane, tagged with the rule name |
+| `console.log / info / warn / error(...)` | goes to the app's log pane, tagged with the rule name. Each message is cut at 8 KB; at most 50 messages per call |
 
 ### Sandbox and limits
 
 - Each script rule runs in its own JavaScriptCore context, on its own serial queue (never on the proxy's threads). Calls of the same rule run one at a time.
 - No network, no files, no timers, no `require` / `import`: only the rule's own file and the helpers above.
 - Each call has a CPU time limit of 1 second. A script that throws, has a syntax error or runs out of time does not break traffic: the request or response passes through unchanged and the error goes to the log.
+- A rule that times out 3 times within a minute is switched off until its script file changes (logged).
+- At most 8 calls of one rule may wait or run at once; further requests skip the rule (logged). A call whose request was cancelled before it started is skipped.
+- If JavaScriptCore's execution time limit is not available on the system, scripts do not run at all (an error is logged once per rule).
 - The proxy recomputes framing: after a body change it fixes `Content-Length` / `Transfer-Encoding` itself. Other headers are sent exactly as the script left them.
 
 ## Examples

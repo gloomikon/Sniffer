@@ -26,6 +26,7 @@ make generate        # xcodegen generate (project.yml is the source of truth)
 make open            # generate + open in Xcode
 make build           # Debug build into build.noindex
 make core-test       # SnifferCore package tests (swift test) — fast, no Xcode project
+make package-test    # all three packages (SnifferCore, SnifferRules, SnifferMCP)
 make test            # package tests + app tests (Swift Testing)
 make run             # build + open "build.noindex/Build/Products/Debug/Sniffer Debug.app"
 make install         # Release build, ad-hoc signed, copied to /Applications/Sniffer.app
@@ -36,7 +37,7 @@ Raw commands, if needed:
 ```bash
 xcodebuild -project Sniffer.xcodeproj -scheme Sniffer -destination 'platform=macOS' -derivedDataPath build.noindex build
 xcodebuild -project Sniffer.xcodeproj -scheme Sniffer -destination 'platform=macOS' -derivedDataPath build.noindex test
-cd Packages/SnifferCore && swift test
+cd Packages/SnifferCore && swift test     # likewise Packages/SnifferRules, Packages/SnifferMCP
 ```
 
 A hung NIO test blocks `swift test` forever: in automation wrap it, e.g. `perl -e 'alarm 120; exec @ARGV' swift test`.

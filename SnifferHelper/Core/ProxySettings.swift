@@ -61,6 +61,13 @@ nonisolated struct ServiceProxySettings: Codable, Equatable, Sendable {
         return result
     }
 
+    /// True when the web or secure web proxy is on and points at `host` with a port in `ports`.
+    func pointsAt(host: String, ports: ClosedRange<Int>) -> Bool {
+        let http = (httpEnable ?? 0) != 0 && httpProxy == host && httpPort.map(ports.contains) == true
+        let https = (httpsEnable ?? 0) != 0 && httpsProxy == host && httpsPort.map(ports.contains) == true
+        return http || https
+    }
+
     /// True when the web or secure web proxy is on and points at `host:port`.
     func pointsAt(host: String, port: Int) -> Bool {
         let http = (httpEnable ?? 0) != 0 && httpProxy == host && httpPort == port
@@ -95,6 +102,15 @@ nonisolated struct NetworkServiceProxies: Equatable, Sendable {
     var name: String
     var enabled: Bool
     var settings: ServiceProxySettings
+    /// Read-only: a PAC file (`ProxyAutoConfigEnable`) or auto-discovery (`ProxyAutoDiscoveryEnable`) is on.
+    /// macOS prefers it over the web proxy, so it can route traffic around Sniffer. The helper never changes it.
+    var autoProxyEnabled: Bool = false
+
+    static func autoProxyEnabled(in dictionary: [String: Any]) -> Bool {
+        let pac = (dictionary["ProxyAutoConfigEnable"] as? NSNumber)?.intValue ?? 0
+        let discovery = (dictionary["ProxyAutoDiscoveryEnable"] as? NSNumber)?.intValue ?? 0
+        return pac != 0 || discovery != 0
+    }
 }
 
 /// Reads and writes proxy settings. The real implementation uses SCPreferences; tests use a fake.

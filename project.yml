@@ -6,9 +6,15 @@ options:
   createIntermediateGroups: true
   developmentLanguage: en
   xcodeVersion: "27.0"
+  # Adds input files to the helper-pin build rule (XcodeGen has no key for them).
+  postGenCommand: /bin/sh SnifferHelper/patch-helper-pin-rule.sh
 packages:
   SnifferCore:
     path: Packages/SnifferCore
+  SnifferRules:
+    path: Packages/SnifferRules
+  SnifferMCP:
+    path: Packages/SnifferMCP
 settings:
   base:
     # Ad-hoc signing: the app must build and install on Macs without an Apple account.
@@ -27,6 +33,11 @@ targets:
     sources:
       - path: Sniffer
       - path: Shared
+      - path: SnifferHelper/HelperPin.helperpin
+        buildPhase: sources
+      # Script API reference returned to agents by MCP get_script_api.
+      - path: Packages/SnifferRules/SCRIPTING.md
+        buildPhase: resources
       # launchd job of the root helper, next to its binary (the installer embeds the same content).
       - path: SnifferHelper/com.gloomikon.sniffer.helper.plist
         buildPhase:
@@ -36,6 +47,16 @@ targets:
     dependencies:
       - package: SnifferCore
         product: SnifferCore
+      - package: SnifferRules
+        product: SnifferRules
+      - package: SnifferMCP
+        product: SnifferControl
+      # Stdio MCP server for coding agents: `claude mcp add sniffer -- <app>/Contents/MacOS/sniffer-mcp`.
+      - target: sniffer-mcp
+        embed: true
+        codeSign: false
+        copy:
+          destination: executables
       # Root helper binary, installed from the bundle into /Library/PrivilegedHelperTools by HelperInstaller.
       - target: SnifferHelper
         embed: true
@@ -43,6 +64,17 @@ targets:
         copy:
           destination: wrapper
           subpath: Contents/Library/LaunchServices
+    buildRules:
+      # Pins the helper built for this app (cdhash of every slice) as a Swift constant in the build dir.
+      # A build rule (not a script phase) so the generated Swift file is compiled; it reruns when the helper
+      # binary changes (input file). SnifferHelper builds first (target dependency).
+      - name: Pin helper requirement
+        filePattern: "*.helperpin"
+        script: /bin/sh "$SRCROOT/SnifferHelper/generate-helper-requirement.sh" "$BUILT_PRODUCTS_DIR/com.gloomikon.sniffer.helper.requirement" "$DERIVED_FILE_DIR/HelperBuildInfo.swift"
+        # Input files (the helper's requirement file, the script) are added by SnifferHelper/patch-helper-pin-rule.sh.
+        outputFiles:
+          - $(DERIVED_FILE_DIR)/HelperBuildInfo.swift
+        runOncePerArchitecture: false
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.gloomikon.sniffer
@@ -61,6 +93,8 @@ targets:
         Release:
           ENABLE_HARDENED_RUNTIME: YES
           OTHER_CODE_SIGN_FLAGS: "--options=runtime"
+          # Xcode adds get-task-allow to ad-hoc signatures by default; the helper refuses debuggable callers.
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: NO
         Debug:
           PRODUCT_BUNDLE_IDENTIFIER: com.gloomikon.sniffer.debug
           INFOPLIST_KEY_CFBundleDisplayName: Sniffer Debug
@@ -74,6 +108,8 @@ targets:
       - path: SnifferHelper
         excludes:
           - "*.plist"
+          - "*.sh"
+          - "*.helperpin"
       - path: Shared
     settings:
       base:
@@ -86,8 +122,33 @@ targets:
         # XPC callbacks arrive on arbitrary queues; the helper serializes on its own queue instead of the main actor.
         SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
         SKIP_INSTALL: YES
-        # libbsm: audit_token_to_pid.
-        OTHER_LDFLAGS: "-lbsm"
+        # Signed by sign-helper.sh (ad-hoc, hardened runtime) so the requirement is known before the app compiles.
+        CODE_SIGNING_ALLOWED: NO
+    postBuildScripts:
+      - name: Sign helper and write its requirement
+        script: /bin/sh "$SRCROOT/SnifferHelper/sign-helper.sh" "$BUILT_PRODUCTS_DIR/$EXECUTABLE_PATH" "$BUILT_PRODUCTS_DIR/com.gloomikon.sniffer.helper.requirement"
+        inputFiles:
+          - $(SRCROOT)/SnifferHelper/sign-helper.sh
+          - $(BUILT_PRODUCTS_DIR)/$(EXECUTABLE_PATH)
+        outputFiles:
+          - $(BUILT_PRODUCTS_DIR)/com.gloomikon.sniffer.helper.requirement
+  sniffer-mcp:
+    # Built from the SnifferMCP package's executable sources so it can ship inside the app bundle.
+    type: tool
+    platform: macOS
+    sources:
+      - path: Packages/SnifferMCP/Sources/sniffer-mcp
+    dependencies:
+      - package: SnifferMCP
+        product: SnifferMCPServer
+      - package: SnifferMCP
+        product: SnifferControl
+    settings:
+      base:
+        PRODUCT_NAME: sniffer-mcp
+        PRODUCT_BUNDLE_IDENTIFIER: com.gloomikon.sniffer.mcp
+        SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
+        SKIP_INSTALL: YES
         ENABLE_HARDENED_RUNTIME: YES
         OTHER_CODE_SIGN_FLAGS: "--options=runtime"
   SnifferTests:

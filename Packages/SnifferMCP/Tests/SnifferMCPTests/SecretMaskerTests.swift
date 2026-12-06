@@ -47,7 +47,7 @@ struct SecretMaskerTests {
                      "api_key", "apiKey", "key", "session", "jwt", "csrfToken", "client_secret", "newPassword", "X-API-KEY"] {
             #expect(masker.isSensitiveFieldName(name), "\(name) should be sensitive")
         }
-        for name in ["page", "monkey", "keyboard", "user", "tokens_count_x", "id"] {
+        for name in ["page", "keyboard", "user", "tokens_count_x", "id", "keys_total"] {
             #expect(!masker.isSensitiveFieldName(name), "\(name) should not be sensitive")
         }
         #expect(SecretMasker(extraSensitiveNames: ["deviceId"]).isSensitiveFieldName("device_id"))

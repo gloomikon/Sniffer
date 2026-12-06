@@ -107,11 +107,11 @@ public struct ControlClient: ControlCalling {
             throw ControlClientError.connectionClosed
         }
 
-        var buffer = UnixSocket.LineBuffer(maxLineBytes: maxMessageBytes)
+        var buffer = LineSplitter(maxLineBytes: maxMessageBytes)
         var chunk = [UInt8](repeating: 0, count: 64 * 1024)
         while true {
             switch buffer.next() {
-            case .tooLarge:
+            case .oversized:
                 throw ControlClientError.responseTooLarge
             case .line(let data):
                 if data.isBlankLine { continue }
@@ -127,7 +127,7 @@ public struct ControlClient: ControlCalling {
                     guard response.id == request.id else { throw ControlClientError.badResponse("unexpected response id") }
                     return result
                 }
-            case .needMore:
+            case nil:
                 let remaining = deadline.timeIntervalSinceNow
                 guard remaining > 0 else { throw ControlClientError.timedOut(seconds: timeoutSeconds) }
                 var pollFD = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)

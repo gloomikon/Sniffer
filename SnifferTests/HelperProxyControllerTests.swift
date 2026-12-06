@@ -34,9 +34,22 @@ private final class FakeBackend: ProxySettingsBackend {
 
 private final class MemoryStore: SavedStateStore {
     var state: SavedProxyState?
-    func load() throws -> SavedProxyState? { state }
-    func save(_ state: SavedProxyState) throws { self.state = state }
+    var corrupt = false
+    var quarantined = false
+    func load() throws -> SavedProxyState? {
+        if corrupt { throw CocoaError(.propertyListReadCorrupt) }
+        return state
+    }
+    func save(_ state: SavedProxyState) throws {
+        self.state = state
+        corrupt = false
+    }
     func delete() throws { state = nil }
+    func quarantine() throws {
+        quarantined = true
+        corrupt = false
+        state = nil
+    }
 }
 
 private let wifiOriginal = ServiceProxySettings(
@@ -182,6 +195,98 @@ struct HelperProxyControllerTests {
         let backend = FakeBackend([NetworkServiceProxies(id: "x", name: "X", enabled: false, settings: .init())])
         let controller = ProxyController(backend: backend, store: MemoryStore())
         #expect(throws: ProxyControllerError.noEnabledServices) { try controller.enable(port: 9190) }
+    }
+}
+
+struct HelperCorruptSnapshotTests {
+    private func loopback(_ port: Int) -> ServiceProxySettings {
+        ServiceProxySettings(
+            httpEnable: 1, httpProxy: "127.0.0.1", httpPort: port,
+            httpsEnable: 1, httpsProxy: "127.0.0.1", httpsPort: port, exceptionsList: ["*.local"]
+        )
+    }
+
+    @Test func unreadableSnapshotIsQuarantinedAndLoopbackProxiesTurnedOff() throws {
+        let foreign = ServiceProxySettings(httpEnable: 1, httpProxy: "10.0.0.1", httpPort: 8080)
+        let backend = FakeBackend([
+            NetworkServiceProxies(id: "wifi", name: "Wi-Fi", enabled: true, settings: loopback(9190)),
+            NetworkServiceProxies(id: "eth", name: "Ethernet", enabled: true, settings: foreign),
+        ])
+        let store = MemoryStore()
+        store.corrupt = true
+        let controller = ProxyController(backend: backend, store: store)
+
+        #expect(try controller.restore())
+        #expect(store.quarantined)
+        let wifi = try #require(backend.settings("wifi"))
+        #expect(wifi.httpEnable == 0 && wifi.httpsEnable == 0 && wifi.exceptionsList == ["*.local"])
+        #expect(backend.settings("eth") == foreign)
+        #expect(try controller.restore() == false) // no longer blocks
+    }
+
+    @Test func lastKnownPortLimitsCleanupToOurPort() throws {
+        let backend = FakeBackend([
+            NetworkServiceProxies(id: "wifi", name: "Wi-Fi", enabled: true, settings: ServiceProxySettings()),
+        ])
+        let store = MemoryStore()
+        let controller = ProxyController(backend: backend, store: store)
+        try controller.enable(port: 9190)
+        // Another local proxy on a service added later, then the snapshot gets corrupted.
+        backend.items.append(NetworkServiceProxies(id: "usb", name: "USB", enabled: true, settings: loopback(9090)))
+        store.corrupt = true
+
+        try controller.restore()
+        #expect(backend.settings("wifi")?.httpEnable == 0)
+        #expect(backend.settings("usb") == loopback(9090))
+    }
+
+    @Test func enableRecoversFromUnreadableSnapshot() throws {
+        let backend = makeBackend()
+        let store = MemoryStore()
+        store.corrupt = true
+        let controller = ProxyController(backend: backend, store: store)
+        try controller.enable(port: 9190)
+        #expect(store.quarantined)
+        #expect(store.state?.services["wifi"] == wifiOriginal)
+    }
+
+    @Test func fileStoreQuarantinesCorruptFile() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("sniffer-helper-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SavedStateFileStore(url: directory.appendingPathComponent("helper-saved-proxies.plist"))
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data("not a plist".utf8).write(to: store.url)
+        #expect(throws: (any Error).self) { try store.load() }
+
+        let backend = makeBackend()
+        let controller = ProxyController(backend: backend, store: store)
+        #expect(try controller.restore())
+        #expect(!FileManager.default.fileExists(atPath: store.url.path))
+        #expect(FileManager.default.fileExists(atPath: store.quarantineURL.path))
+        #expect(try store.load() == nil)
+    }
+}
+
+struct HelperAutoProxyAndPolicyTests {
+    @Test func detectsPACAndAutoDiscovery() throws {
+        #expect(NetworkServiceProxies.autoProxyEnabled(in: ["ProxyAutoConfigEnable": 1, "ProxyAutoConfigURLString": "http://x/p.pac"]))
+        #expect(NetworkServiceProxies.autoProxyEnabled(in: ["ProxyAutoDiscoveryEnable": 1]))
+        #expect(!NetworkServiceProxies.autoProxyEnabled(in: ["ProxyAutoConfigEnable": 0, "HTTPEnable": 1]))
+
+        let backend = makeBackend()
+        let controller = ProxyController(backend: backend, store: MemoryStore())
+        #expect(try controller.autoProxyEnabled() == false)
+        backend.items[2].autoProxyEnabled = true // disabled service: ignored
+        #expect(try controller.autoProxyEnabled() == false)
+        backend.items[0].autoProxyEnabled = true
+        #expect(try controller.autoProxyEnabled())
+    }
+
+    @Test func callerPolicyNeedsHardenedRuntimeWithoutGetTaskAllow() {
+        #expect(CallerPolicy.isAcceptable(codeFlags: 0x10002, entitlements: nil))
+        #expect(CallerPolicy.isAcceptable(codeFlags: 0x10002, entitlements: ["com.apple.security.get-task-allow": false]))
+        #expect(!CallerPolicy.isAcceptable(codeFlags: 0x2, entitlements: nil))
+        #expect(!CallerPolicy.isAcceptable(codeFlags: 0x10002, entitlements: ["com.apple.security.get-task-allow": true]))
     }
 }
 

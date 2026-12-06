@@ -103,14 +103,15 @@ struct HelperInstallerTests {
     }
 
     @Test func generatedLaunchdPlistMatchesRepoFile() throws {
-        let repoFile = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("SnifferHelper/com.gloomikon.sniffer.helper.plist")
+        // The repo file is copied into the app bundle; reading it from there avoids a macOS
+        // "access your Documents folder" prompt that would hang the test host.
+        let repoFile = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Library/LaunchServices/com.gloomikon.sniffer.helper.plist")
         let fromRepo = try PropertyListSerialization.propertyList(from: Data(contentsOf: repoFile), format: nil) as? NSDictionary
         let generated = try PropertyListSerialization.propertyList(from: HelperInstaller.launchdPlistData(), format: nil) as? NSDictionary
         #expect(fromRepo != nil)
         #expect(fromRepo == generated)
-        #expect(generated?["KeepAlive"] == nil)
+        #expect((generated?["KeepAlive"] as? NSDictionary)?["SuccessfulExit"] as? Bool == false)
         #expect(generated?["RunAtLoad"] as? Bool == true)
     }
 
@@ -140,5 +141,29 @@ struct HelperInstallerTests {
         try process.run()
         process.waitUntilExit()
         #expect(process.terminationStatus == 0)
+    }
+
+    @Test func buildTimePinMatchesBundledHelper() throws {
+        // The requirement compiled into the app (HelperBuildInfo) must accept the helper shipped in the bundle,
+        // exactly as the install script checks it with codesign (read-only here).
+        let requirement = try HelperInstaller.requirement(
+            identifier: HelperConstants.label,
+            designatedRequirement: HelperBuildInfo.helperDesignatedRequirement
+        )
+        let helper = Bundle.main.bundleURL
+            .appending(path: HelperConstants.bundleSubdirectory)
+            .appending(path: HelperConstants.label)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        process.arguments = ["--verify", "-R", "=" + requirement, helper.path]
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0)
+    }
+
+    @Test @MainActor func debugBuildRefusesToInstall() {
+        // Tests run against the Debug app: no hardened runtime, so it must refuse before any prompt.
+        #expect(throws: HelperInstallerError.notInstalledBuild) { try HelperInstaller.install() }
+        #expect(HelperInstallerError.notInstalledBuild.errorDescription == "Install Sniffer with `make install` to use the system proxy.")
     }
 }

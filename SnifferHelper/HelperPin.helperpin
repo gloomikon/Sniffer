@@ -1,0 +1,3 @@
+Marker for the "Pin helper requirement" build rule of the Sniffer target (project.yml).
+The rule runs generate-helper-requirement.sh on the built helper and compiles the generated
+HelperBuildInfo.swift (in the build directory, not in git).

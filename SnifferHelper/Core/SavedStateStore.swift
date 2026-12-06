@@ -4,6 +4,8 @@ nonisolated protocol SavedStateStore: AnyObject {
     func load() throws -> SavedProxyState?
     func save(_ state: SavedProxyState) throws
     func delete() throws
+    /// Moves an unreadable saved file aside (`.corrupt`) so it can never block restore or enable again.
+    func quarantine() throws
 }
 
 /// Saved settings as a binary plist. The file is written with mode 0600 and its directory with 0755;
@@ -44,5 +46,14 @@ nonisolated final class SavedStateFileStore: SavedStateStore {
     func delete() throws {
         guard FileManager.default.fileExists(atPath: url.path) else { return }
         try FileManager.default.removeItem(at: url)
+    }
+
+    var quarantineURL: URL { url.appendingPathExtension("corrupt") }
+
+    func quarantine() throws {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        guard rename(url.path, quarantineURL.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
     }
 }

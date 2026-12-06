@@ -49,10 +49,11 @@ final class HelperCore: @unchecked Sendable {
         queue.sync { restoreLocked(reason: "disable") }
     }
 
-    func status() -> (Bool, Int) {
+    func status() -> (enabled: Bool, port: Int, autoProxy: Bool) {
         queue.sync {
-            guard let port = try? controller.enabledPort() else { return (false, 0) }
-            return (true, port)
+            let autoProxy = (try? controller.autoProxyEnabled()) ?? false
+            guard let port = try? controller.enabledPort() else { return (false, 0, autoProxy) }
+            return (true, port, autoProxy)
         }
     }
 
@@ -63,24 +64,32 @@ final class HelperCore: @unchecked Sendable {
         }
     }
 
-    /// Restores settings, deletes the helper's files. The caller unloads the job afterwards.
-    func uninstall() -> String? {
+    /// Restores settings, then deletes the helper's files even if the restore failed (a helper that stays
+    /// installed but broken helps nobody). The caller unloads the job afterwards.
+    /// Returns (files removed, message for the app).
+    func uninstall() -> (removed: Bool, message: String?) {
         queue.sync {
-            if let error = restoreLocked(reason: "uninstall") { return error }
+            let restoreError = restoreLocked(reason: "uninstall")
             let paths = [
                 HelperConstants.allowedCallersPath,
                 HelperConstants.savedProxiesPath,
+                HelperConstants.savedProxiesPath + ".corrupt",
                 HelperConstants.launchDaemonPlistPath,
                 HelperConstants.installedBinaryPath,
             ]
+            var removeError: String?
             for path in paths where FileManager.default.fileExists(atPath: path) {
-                do { try FileManager.default.removeItem(atPath: path) } catch { return error.localizedDescription }
+                do { try FileManager.default.removeItem(atPath: path) } catch { removeError = error.localizedDescription }
             }
             // Remove the support directory only if nothing else lives there.
             if (try? FileManager.default.contentsOfDirectory(atPath: HelperConstants.supportDirectoryPath))?.isEmpty == true {
                 try? FileManager.default.removeItem(atPath: HelperConstants.supportDirectoryPath)
             }
-            return nil
+            if let removeError { return (false, "Cannot remove the helper: \(removeError)") }
+            if let restoreError {
+                return (true, "The helper was removed, but the previous proxy settings could not be restored: \(restoreError). Check System Settings → Network → Proxies.")
+            }
+            return (true, nil)
         }
     }
 
@@ -127,15 +136,15 @@ final class HelperSession: NSObject, SnifferHelperProtocol, @unchecked Sendable 
         reply(core.disable())
     }
 
-    func status(reply: @escaping @Sendable (Bool, Int) -> Void) {
-        let (enabled, port) = core.status()
-        reply(enabled, port)
+    func status(reply: @escaping @Sendable (Bool, Int, Bool) -> Void) {
+        let status = core.status()
+        reply(status.enabled, status.port, status.autoProxy)
     }
 
     func uninstall(reply: @escaping @Sendable (String?) -> Void) {
-        let error = core.uninstall()
-        reply(error)
-        guard error == nil else { return }
+        let result = core.uninstall()
+        reply(result.message)
+        guard result.removed else { return }
         // Give the reply time to leave, then unload ourselves (launchd sends SIGTERM; exit as a fallback).
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.5) {
             let launchctl = Process()
@@ -156,18 +165,21 @@ final class HelperListenerDelegate: NSObject, NSXPCListenerDelegate, @unchecked 
     }
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
-        let requirements = CallerVerifier.allowedRequirements()
-        guard CallerVerifier.isAllowed(connection, requirements: requirements) else {
+        guard let requirement = CallerVerifier.combinedRequirement(CallerVerifier.allowedRequirements()) else {
+            log.error("No valid allow-list; rejecting pid \(connection.processIdentifier, privacy: .public)")
+            return false
+        }
+        // Primary check, before resume(): XPC enforces the pinned requirement on every message by audit token.
+        connection.setCodeSigningRequirement(requirement)
+        guard CallerVerifier.isAcceptable(connection, requirement: requirement) else {
             log.error("Rejected connection from pid \(connection.processIdentifier, privacy: .public)")
             return false
         }
-        // XPC re-checks the requirement on every message, not only at accept time.
-        connection.setCodeSigningRequirement(CallerVerifier.combinedRequirement(requirements))
 
         let connectionID = ObjectIdentifier(connection)
         connection.exportedInterface = NSXPCInterface(with: SnifferHelperProtocol.self)
         connection.exportedObject = HelperSession(
-            core: core, callerPID: CallerVerifier.pid(of: connection), connectionID: connectionID
+            core: core, callerPID: connection.processIdentifier, connectionID: connectionID
         )
         let core = core
         connection.invalidationHandler = { @Sendable in core.connectionDropped(connectionID) }

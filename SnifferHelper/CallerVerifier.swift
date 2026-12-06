@@ -3,9 +3,14 @@ import Security
 import SystemConfiguration
 import os
 
-/// Decides whether an XPC caller may talk to the helper: its code signature (looked up by audit token, never by
-/// PID or path) must satisfy one of the requirements in the root-owned allow-list written at install time.
-/// Ad-hoc builds have no certificate, so those requirements pin the app's cdhash.
+/// Decides whether an XPC caller may talk to the helper.
+///
+/// Primary check: `NSXPCConnection.setCodeSigningRequirement` with the root-owned allow-list, set before `resume()`;
+/// XPC then enforces it on every message using the audit token. Ad-hoc builds have no certificate, so the
+/// requirements pin the app's cdhash.
+///
+/// Secondary check at accept time (`isAcceptable`): the caller's signature has the hardened runtime and no
+/// `get-task-allow`, and the caller runs as the console user.
 enum CallerVerifier {
     private static let log = Logger(subsystem: HelperConstants.label, category: "caller")
 
@@ -23,38 +28,43 @@ enum CallerVerifier {
         return list.filter { !$0.isEmpty }
     }
 
-    /// One requirement that accepts any of the allowed ones.
-    static func combinedRequirement(_ requirements: [String]) -> String {
-        requirements.map { "(\($0))" }.joined(separator: " or ")
+    /// One requirement that accepts any of the allowed ones; nil when it does not parse.
+    static func combinedRequirement(_ requirements: [String]) -> String? {
+        guard !requirements.isEmpty else { return nil }
+        let combined = requirements.map { "(\($0))" }.joined(separator: " or ")
+        var parsed: SecRequirement?
+        guard SecRequirementCreateWithString(combined as CFString, [], &parsed) == errSecSuccess, parsed != nil else {
+            return nil
+        }
+        return combined
     }
 
-    static func auditToken(of connection: NSXPCConnection) -> audit_token_t? {
-        // `auditToken` is not public API, but it is the documented-by-practice way to get the token from NSXPC.
-        guard let value = connection.value(forKey: "auditToken") as? NSValue else { return nil }
-        var token = audit_token_t()
-        value.getValue(&token, size: MemoryLayout<audit_token_t>.size)
-        return token
-    }
-
-    static func isAllowed(_ connection: NSXPCConnection, requirements: [String]) -> Bool {
-        guard !requirements.isEmpty, var token = auditToken(of: connection) else { return false }
-
-        let tokenData = Data(bytes: &token, count: MemoryLayout<audit_token_t>.size)
-        let attributes = [kSecGuestAttributeAudit: tokenData] as CFDictionary
-        var code: SecCode?
-        guard SecCodeCopyGuestWithAttributes(nil, attributes, [], &code) == errSecSuccess, let code else {
-            log.error("Cannot resolve caller code from audit token")
+    static func isAcceptable(_ connection: NSXPCConnection, requirement: String) -> Bool {
+        guard let code = guestCode(of: connection) else {
+            log.error("Cannot resolve caller code")
             return false
         }
-        var requirement: SecRequirement?
-        guard SecRequirementCreateWithString(combinedRequirement(requirements) as CFString, [], &requirement) == errSecSuccess,
-              let requirement
+        var parsed: SecRequirement?
+        guard SecRequirementCreateWithString(requirement as CFString, [], &parsed) == errSecSuccess, let parsed,
+              SecCodeCheckValidity(code, [], parsed) == errSecSuccess
         else {
-            log.error("Allow-list requirement does not parse")
+            log.error("Caller does not satisfy the pinned requirement")
             return false
         }
-        guard SecCodeCheckValidity(code, [], requirement) == errSecSuccess else {
-            log.error("Caller does not satisfy the pinned requirement")
+        // A SecCode is a SecStaticCode in the C API; Swift keeps them as separate types.
+        let staticCode = unsafeBitCast(code, to: SecStaticCode.self)
+        var info: CFDictionary?
+        let flags = SecCSFlags(rawValue: kSecCSSigningInformation | kSecCSRequirementInformation | kSecCSDynamicInformation)
+        guard SecCodeCopySigningInformation(staticCode, flags, &info) == errSecSuccess,
+              let info = info as? [String: Any]
+        else {
+            log.error("Cannot read caller signing information")
+            return false
+        }
+        let codeFlags = (info[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
+        let entitlements = info[kSecCodeInfoEntitlementsDict as String] as? [String: Any]
+        guard CallerPolicy.isAcceptable(codeFlags: codeFlags, entitlements: entitlements) else {
+            log.error("Caller lacks the hardened runtime or allows debugging")
             return false
         }
         guard callerIsConsoleUser(connection) else {
@@ -64,11 +74,19 @@ enum CallerVerifier {
         return true
     }
 
-    static func pid(of connection: NSXPCConnection) -> pid_t {
-        if let token = auditToken(of: connection) {
-            return audit_token_to_pid(token)
+    /// The caller's code, by audit token when NSXPCConnection exposes it (not public API), else by pid.
+    /// The pid lookup is racy on its own; the per-message requirement check above is what binds the caller.
+    private static func guestCode(of connection: NSXPCConnection) -> SecCode? {
+        var attributes: [CFString: Any] = [kSecGuestAttributePid: connection.processIdentifier]
+        if connection.responds(to: NSSelectorFromString("auditToken")),
+           let value = connection.value(forKey: "auditToken") as? NSValue {
+            var token = audit_token_t()
+            value.getValue(&token, size: MemoryLayout<audit_token_t>.size)
+            attributes = [kSecGuestAttributeAudit: Data(bytes: &token, count: MemoryLayout<audit_token_t>.size)]
         }
-        return connection.processIdentifier
+        var code: SecCode?
+        guard SecCodeCopyGuestWithAttributes(nil, attributes as CFDictionary, [], &code) == errSecSuccess else { return nil }
+        return code
     }
 
     private static func callerIsConsoleUser(_ connection: NSXPCConnection) -> Bool {

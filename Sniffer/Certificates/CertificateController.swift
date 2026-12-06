@@ -34,7 +34,7 @@ final class CertificateController {
     private static let policyKey = "decodePolicy"
 
     /// Debug builds keep their own CA, so a development build never touches the installed app's key.
-    static var keychainTag: String {
+    nonisolated static var keychainTag: String {
         #if DEBUG
         "com.gloomikon.sniffer.debug.root-ca"
         #else
@@ -42,7 +42,7 @@ final class CertificateController {
         #endif
     }
 
-    static var certificateFile: URL {
+    nonisolated static var certificateFile: URL {
         AppPaths.support.appendingPathComponent({
             #if DEBUG
             "root-ca-debug.pem"
@@ -92,8 +92,9 @@ final class CertificateController {
     }
 
     func install(on device: SimulatorTrust.Device) async {
+        guard let pem = try? authority?.rootPEM else { return }
         await perform(device.id) {
-            try SimulatorTrust.install(rootPEMFile: Self.certificateFile, on: device)
+            try Self.withFreshPEM(pem) { try SimulatorTrust.install(rootPEMFile: $0, on: device) }
         }
     }
 
@@ -111,8 +112,9 @@ final class CertificateController {
     }
 
     func trustOnMac() async {
+        guard let pem = try? authority?.rootPEM else { return }
         await perform("mac") {
-            try MacTrust.trust(pemFile: Self.certificateFile)
+            try Self.withFreshPEM(pem) { try MacTrust.trust(pemFile: $0) }
         }
     }
 
@@ -130,6 +132,17 @@ final class CertificateController {
 
     func stopDecoding(host: String) {
         policy.hosts.removeAll { $0.caseInsensitiveCompare(host) == .orderedSame }
+    }
+
+    /// Trust is installed from the certificate in memory, written to a private temp folder just for the call:
+    /// the PEM in Application Support could have been swapped by another process.
+    nonisolated private static func withFreshPEM(_ pem: String, _ work: (URL) throws -> Void) throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("sniffer-ca-" + UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("Sniffer Root CA.pem")
+        try Data(pem.utf8).write(to: file, options: .withoutOverwriting)
+        try work(file)
     }
 
     private func perform(_ id: String, _ work: @escaping @Sendable () throws -> Void) async {

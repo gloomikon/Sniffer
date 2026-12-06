@@ -158,7 +158,8 @@ public struct Rule: Codable, Sendable, Hashable, Identifiable {
         kind = try c.decode(RuleKind.self, forKey: .kind)
         pattern = try c.decode(String.self, forKey: .pattern)
         name = try c.decodeIfPresent(String.self, forKey: .name) ?? pattern
-        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        // A hand-written rule without "enabled" stays off until turned on in Sniffer.
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
         order = try c.decodeIfPresent(Int.self, forKey: .order) ?? 0
         method = try c.decodeIfPresent(String.self, forKey: .method)
         patternKind = try c.decodeIfPresent(PatternKind.self, forKey: .patternKind) ?? .wildcard
@@ -263,5 +264,31 @@ public struct RuleLoadError: Sendable, Hashable {
     public init(path: String, message: String) {
         self.path = path
         self.message = message
+    }
+}
+
+// MARK: - Header and status checks
+
+/// Limits for headers and statuses produced by rules (Map Local files and scripts).
+enum HTTPHeaderCheck {
+    /// Statuses a rule may answer with.
+    static let allowedStatus = 200...599
+
+    /// RFC 9110 `token`: visible ASCII except separators.
+    static func isValidName(_ name: String) -> Bool {
+        guard !name.isEmpty else { return false }
+        return name.utf8.allSatisfy { byte in
+            switch byte {
+            case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "0")...UInt8(ascii: "9"):
+                return true
+            default:
+                return "!#$%&'*+-.^_`|~".utf8.contains(byte)
+            }
+        }
+    }
+
+    /// No CR, LF or NUL (no header splitting or smuggling).
+    static func isValidValue(_ value: String) -> Bool {
+        !value.utf8.contains { $0 == 0x0D || $0 == 0x0A || $0 == 0x00 }
     }
 }

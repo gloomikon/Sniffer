@@ -178,7 +178,7 @@ let scriptPrelude = #"""
   }
   function checkStatus(value) {
     const s = value === undefined ? 200 : Number(value);
-    if (!Number.isInteger(s) || s < 100 || s > 999) throw new Error("invalid response status: " + value);
+    if (!Number.isInteger(s) || s < 200 || s > 599) throw new Error("invalid response status (200-599): " + value);
     return s;
   }
   // A response object returned by a hook: { status, headers, json | body }.

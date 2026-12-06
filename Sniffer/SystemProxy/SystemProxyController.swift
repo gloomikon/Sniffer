@@ -1,0 +1,103 @@
+import Foundation
+import Observation
+
+/// The Mac's system proxy as one switch. Turning it on routes simulator and Mac app traffic through Sniffer;
+/// the helper restores the previous settings when it's turned off, when Sniffer quits or crashes.
+@Observable
+final class SystemProxyController {
+    enum State: Equatable {
+        case checking
+        /// No helper, or one that doesn't accept this build (after a rebuild): install needs the admin password.
+        case needsInstall
+        case off
+        case on(port: Int)
+        case working
+        case failed(String)
+    }
+
+    private(set) var state = State.checking
+    private let client = HelperClient()
+
+    init() {
+        client.onConnectionDrop = { [weak self] in
+            // The helper restores settings when our connection drops; reflect that.
+            Task { await self?.refresh() }
+        }
+    }
+
+    var isOn: Bool {
+        if case .on = state { return true }
+        return false
+    }
+
+    func refresh() async {
+        if await client.needsInstall() {
+            state = .needsInstall
+            return
+        }
+        do {
+            let status = try await client.status()
+            state = status.proxyEnabled ? .on(port: status.port ?? 0) : .off
+        } catch {
+            state = .failed(error.localizedDescription)
+        }
+    }
+
+    /// Installs or updates the helper. Shows the macOS admin password prompt once.
+    func install() async {
+        state = .working
+        do {
+            try HelperInstaller.install()
+            client.invalidate()
+            // launchd needs a moment to start the new job.
+            for _ in 0..<20 where await client.needsInstall() {
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        } catch {
+            state = .failed(error.localizedDescription)
+            return
+        }
+        await refresh()
+    }
+
+    func enable(port: Int) async {
+        state = .working
+        do {
+            try await client.enable(port: port)
+        } catch {
+            state = .failed(error.localizedDescription)
+            return
+        }
+        await refresh()
+    }
+
+    func disable() async {
+        state = .working
+        do {
+            try await client.disable()
+        } catch {
+            state = .failed(error.localizedDescription)
+            return
+        }
+        await refresh()
+    }
+
+    /// Called on quit: restore now rather than relying on the dropped connection.
+    func disableForQuit() async {
+        switch state {
+        case .off, .needsInstall: return
+        default: try? await client.disable()
+        }
+    }
+
+    func uninstall() async {
+        state = .working
+        do {
+            try await client.uninstall()
+        } catch {
+            try? HelperInstaller.uninstall()
+        }
+        client.invalidate()
+        await refresh()
+    }
+}

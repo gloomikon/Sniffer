@@ -1,0 +1,144 @@
+import AppKit
+import SwiftUI
+
+/// Monospaced NSTextView: fast with large text (SwiftUI `Text` is not), editable for scripts and bodies.
+struct CodeTextView: NSViewRepresentable {
+    @Binding var text: String
+    var isEditable = false
+    var wrapsLines = true
+    var accessibilityLabel: String = "Text"
+
+    init(text: Binding<String>, isEditable: Bool = true, wrapsLines: Bool = true, accessibilityLabel: String = "Text") {
+        _text = text
+        self.isEditable = isEditable
+        self.wrapsLines = wrapsLines
+        self.accessibilityLabel = accessibilityLabel
+    }
+
+    /// Read-only.
+    init(_ text: String, wrapsLines: Bool = true, accessibilityLabel: String = "Text") {
+        _text = .constant(text)
+        self.isEditable = false
+        self.wrapsLines = wrapsLines
+        self.accessibilityLabel = accessibilityLabel
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator(text: $text) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.hasVerticalScroller = true
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = false
+        let textView = LocalCopyTextView(usingTextLayoutManager: true)
+        textView.autoresizingMask = [.width]
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.minSize = .zero
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.widthTracksTextView = true
+        scrollView.documentView = textView
+        textView.delegate = context.coordinator
+        textView.isRichText = false
+        textView.importsGraphics = false
+        textView.allowsUndo = true
+        textView.usesFindBar = true
+        textView.isIncrementalSearchingEnabled = true
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.isAutomaticTextReplacementEnabled = false
+        textView.isAutomaticSpellingCorrectionEnabled = false
+        textView.isContinuousSpellCheckingEnabled = false
+        textView.isGrammarCheckingEnabled = false
+        textView.smartInsertDeleteEnabled = false
+        textView.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize - 1, weight: .regular)
+        textView.textColor = .labelColor
+        textView.drawsBackground = false
+        textView.textContainerInset = NSSize(width: 6, height: 6)
+        textView.setAccessibilityLabel(accessibilityLabel)
+        applyWrapping(to: textView, in: scrollView)
+        textView.string = text
+        context.coordinator.shown = text
+        textView.isEditable = isEditable
+        textView.isSelectable = true
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        guard let textView = scrollView.documentView as? NSTextView else { return }
+        context.coordinator.text = $text
+        textView.isEditable = isEditable
+        if context.coordinator.shown != text {
+            let selection = textView.selectedRanges
+            textView.string = text
+            context.coordinator.shown = text
+            if isEditable {
+                let length = (text as NSString).length
+                textView.selectedRanges = selection.filter { $0.rangeValue.upperBound <= length }
+            } else {
+                textView.scroll(.zero)
+            }
+        }
+    }
+
+    private func applyWrapping(to textView: NSTextView, in scrollView: NSScrollView) {
+        guard !wrapsLines, let container = textView.textContainer else { return }
+        scrollView.hasHorizontalScroller = true
+        textView.isHorizontallyResizable = true
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        container.widthTracksTextView = false
+        container.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var text: Binding<String>
+        /// The text last put into (or typed into) the view. Comparing against it is O(1) when unchanged
+        /// (same string storage); reading `textView.string` would copy and compare megabytes on every update.
+        var shown = ""
+
+        init(text: Binding<String>) {
+            self.text = text
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            shown = textView.string
+            text.wrappedValue = shown
+        }
+    }
+}
+
+/// Cmd-C puts the selection on this Mac's pasteboard only (captured tokens must not reach Universal Clipboard).
+final class LocalCopyTextView: NSTextView {
+    override func copy(_ sender: Any?) {
+        let range = selectedRange()
+        guard range.length > 0 else { return }
+        Pasteboard.copy((string as NSString).substring(with: range))
+    }
+}
+
+/// Copies plain text to the general pasteboard.
+enum Pasteboard {
+    static func copy(_ text: String) {
+        let board = NSPasteboard.general
+        // Local only: captured tokens must not sync to other devices through Universal Clipboard.
+        board.prepareForNewContents(with: .currentHostOnly)
+        board.setString(text, forType: .string)
+    }
+}
+
+/// A small capsule label: rule kinds, the agent badge, rule names in the traffic table.
+struct Badge: View {
+    let text: String
+    var color: Color = .accentColor
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.semibold))
+            .lineLimit(1)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1)
+            .foregroundStyle(color)
+            .background(color.opacity(0.15), in: .capsule)
+    }
+}

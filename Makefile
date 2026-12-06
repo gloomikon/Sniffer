@@ -2,7 +2,11 @@ PROJECT = Sniffer.xcodeproj
 DERIVED = build.noindex
 XCB = xcodebuild -project $(PROJECT) -scheme Sniffer -destination 'platform=macOS' -derivedDataPath $(DERIVED)
 
-.PHONY: open generate build test core-test run install
+# A hung NIO test would block `swift test` forever: every package run is capped.
+SWIFT_TEST = perl -e 'alarm 900; exec @ARGV' swift test
+PACKAGES = Packages/SnifferCore Packages/SnifferRules Packages/SnifferMCP
+
+.PHONY: open generate build test core-test package-test run install
 
 generate:
 	xcodegen generate
@@ -13,12 +17,15 @@ open: generate
 build: generate
 	$(XCB) build
 
-test: generate
-	cd Packages/SnifferCore && swift test
+test: package-test generate
 	$(XCB) test
 
+# Fast: only the Swift packages, no Xcode project.
+package-test:
+	@for p in $(PACKAGES); do echo "== $$p"; (cd $$p && $(SWIFT_TEST)) || exit 1; done
+
 core-test:
-	cd Packages/SnifferCore && swift test
+	cd Packages/SnifferCore && $(SWIFT_TEST)
 
 run: build
 	open "$(DERIVED)/Build/Products/Debug/Sniffer Debug.app"

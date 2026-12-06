@@ -216,15 +216,15 @@ public struct UpdateRuleParams: Codable, Sendable, Hashable {
         }
         self.init(
             id: try container.decodeFlexibleID(forKey: .id),
-            folder: try container.decodeIfPresent(String.self, forKey: .folder),
-            name: try container.decodeIfPresent(String.self, forKey: .name),
-            pattern: try container.decodeIfPresent(String.self, forKey: .pattern),
+            folder: try container.decodeNonEmptyIfPresent(forKey: .folder),
+            name: try container.decodeNonEmptyIfPresent(forKey: .name),
+            pattern: try container.decodeNonEmptyIfPresent(forKey: .pattern),
             patternKind: try container.decodeIfPresent(PatternKind.self, forKey: .patternKind),
             method: try container.decodeIfPresent(String.self, forKey: .method),
             status: status,
             headers: try container.decodeIfPresent([HTTPHeader].self, forKey: .headers),
             body: try container.decodeIfPresent(String.self, forKey: .body),
-            source: try container.decodeIfPresent(String.self, forKey: .source)
+            source: try container.decodeNonEmptyIfPresent(forKey: .source)
         )
     }
 
@@ -291,6 +291,12 @@ extension KeyedDecodingContainer {
     /// Accepts `"42"` or `42`.
     func decodeFlexibleID(forKey key: Key) throws -> String {
         if let number = try? decode(Int.self, forKey: key) { return String(number) }
+        return try decodeNonEmpty(forKey: key)
+    }
+
+    /// Absent or null → nil; present but blank → error (a blank folder/name/pattern/source is never valid).
+    func decodeNonEmptyIfPresent(forKey key: Key) throws -> String? {
+        guard contains(key), try !decodeNil(forKey: key) else { return nil }
         return try decodeNonEmpty(forKey: key)
     }
 

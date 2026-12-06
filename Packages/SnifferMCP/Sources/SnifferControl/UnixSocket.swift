@@ -89,38 +89,93 @@ enum UnixSocket {
         return uid
     }
 
-    /// Splits complete `\n`-terminated lines out of a growing buffer. Bytes are scanned once.
-    struct LineBuffer {
-        private var storage = Data()
-        /// Offset (from `storage.startIndex`) up to which no newline exists.
-        private var scanned = 0
-        let maxLineBytes: Int
-
-        init(maxLineBytes: Int) { self.maxLineBytes = maxLineBytes }
-
-        enum Next { case line(Data), needMore, tooLarge }
-
-        mutating func append(_ bytes: UnsafeRawBufferPointer) { storage.append(contentsOf: bytes) }
-
-        mutating func next() -> Next {
-            let searchStart = storage.index(storage.startIndex, offsetBy: scanned)
-            if let newline = storage[searchStart...].firstIndex(of: 0x0A) {
-                let line = storage[storage.startIndex..<newline]
-                if line.count > maxLineBytes { return .tooLarge }
-                let result = Data(line)
-                storage = Data(storage[storage.index(after: newline)...])
-                scanned = 0
-                return .line(result)
-            }
-            scanned = storage.count
-            return storage.count > maxLineBytes ? .tooLarge : .needMore
-        }
-    }
 }
 
 extension Data {
     /// True when the line is empty or only whitespace (blank lines are skipped, not errors).
     var isBlankLine: Bool {
         allSatisfy { $0 == 0x20 || $0 == 0x09 || $0 == 0x0D }
+    }
+}
+
+/// Splits a byte stream into lines on `\n` (0x0A) only — never on U+2028/2029/0085 — with a size cap.
+/// Bytes are scanned once; consumed bytes are dropped in bulk, not per line.
+public struct LineSplitter: Sendable {
+    public enum Item: Equatable, Sendable {
+        case line(Data)
+        /// A line longer than `maxLineBytes`. With `discardOversized`, its bytes are skipped up to the next
+        /// newline and splitting continues; otherwise the splitter stays in this state.
+        case oversized
+    }
+
+    public let maxLineBytes: Int
+    public let discardOversized: Bool
+    private var storage: [UInt8] = []
+    private var start = 0
+    /// Bytes after `start` already searched without finding a newline.
+    private var scanned = 0
+    private var discarding = false
+
+    public init(maxLineBytes: Int, discardOversized: Bool = false) {
+        self.maxLineBytes = maxLineBytes
+        self.discardOversized = discardOversized
+    }
+
+    public mutating func append(_ bytes: UnsafeRawBufferPointer) {
+        if start > 0, start >= storage.count / 2 {
+            storage.removeSubrange(0..<start)
+            start = 0
+        }
+        storage.append(contentsOf: bytes)
+    }
+
+    public mutating func append(_ data: Data) {
+        data.withUnsafeBytes { append($0) }
+    }
+
+    /// The next complete item, or nil when more bytes are needed.
+    public mutating func next() -> Item? {
+        while true {
+            let searchFrom = start + scanned
+            let newline = storage[searchFrom...].firstIndex(of: 0x0A)
+            if discarding {
+                guard let newline else {
+                    start = storage.count
+                    scanned = 0
+                    return nil
+                }
+                start = newline + 1
+                scanned = 0
+                discarding = false
+                continue
+            }
+            guard let newline else {
+                scanned = storage.count - start
+                guard scanned > maxLineBytes else { return nil }
+                return oversized()
+            }
+            if newline - start > maxLineBytes { return oversized() }
+            let line = Data(storage[start..<newline])
+            start = newline + 1
+            scanned = 0
+            return .line(line)
+        }
+    }
+
+    private mutating func oversized() -> Item {
+        if discardOversized { discarding = true }
+        return .oversized
+    }
+
+    /// At end of input: the unterminated last line, if any (nil when empty or being discarded).
+    public mutating func finish() -> Data? {
+        defer {
+            storage.removeAll()
+            start = 0
+            scanned = 0
+            discarding = false
+        }
+        guard !discarding, start < storage.count else { return nil }
+        return Data(storage[start...])
     }
 }

@@ -13,10 +13,31 @@ import Synchronization
 /// and an error goes to the log.
 public final class RuleEngine: Sendable {
     private let snapshotProvider: @Sendable () -> RuleSnapshot
-    private let hosts = Mutex<[String: ScriptHost]>([:])
+    /// Per rule ID: the current context (if any) and `ctx.state`, which outlives contexts.
+    private let slots = Mutex<[String: ScriptSlot]>([:])
+    private let breakers = Mutex<[String: Breaker]>([:])
+    /// Problems reported once per key (regex timeouts, scripts unavailable).
+    private let reportedOnce = Mutex<Set<String>>([])
+    private let bodyReader = BodyFileReader()
     private let logBroadcaster = Broadcaster<RuleLogEntry>()
     private let onLog: (@Sendable (RuleLogEntry) -> Void)?
     private let scriptTimeLimit: Double
+    private let scriptsAllowed: Bool
+
+    private struct ScriptSlot {
+        var host: ScriptHost?
+        let state: ScriptState
+    }
+
+    /// Recent timeouts of one rule; `trippedSource` is set when the rule is switched off.
+    private struct Breaker {
+        var timeouts: [ContinuousClock.Instant] = []
+        var trippedSource: String?
+    }
+
+    /// Timeouts within `breakerWindow` that switch a script rule off until its source changes.
+    static let breakerThreshold = 3
+    static let breakerWindow: Duration = .seconds(60)
 
     /// Longest delay a rule may add (map local `delayMs` or script `delay()`).
     public static let maxDelayMs = 120_000
@@ -29,9 +50,17 @@ public final class RuleEngine: Sendable {
         self.init(snapshotProvider: { store.snapshot }, scriptTimeLimit: scriptTimeLimit, onLog: onLog)
     }
 
-    init(snapshotProvider: @escaping @Sendable () -> RuleSnapshot, scriptTimeLimit: Double = 1.0, onLog: (@Sendable (RuleLogEntry) -> Void)? = nil) {
+    /// - Parameter scriptsAllowed: scripts run only when JavaScriptCore's time limit is available;
+    ///   tests may override it.
+    init(
+        snapshotProvider: @escaping @Sendable () -> RuleSnapshot,
+        scriptTimeLimit: Double = 1.0,
+        scriptsAllowed: Bool = ScriptTimeLimit.isAvailable,
+        onLog: (@Sendable (RuleLogEntry) -> Void)? = nil
+    ) {
         self.snapshotProvider = snapshotProvider
         self.scriptTimeLimit = scriptTimeLimit
+        self.scriptsAllowed = scriptsAllowed
         self.onLog = onLog
     }
 
@@ -40,7 +69,7 @@ public final class RuleEngine: Sendable {
     }
 
     /// `true` when JavaScriptCore's per-call execution time limit could be installed.
-    /// When `false`, a runaway script is abandoned after max(3 × limit, limit + 2 s) but keeps one thread busy.
+    /// When `false`, script rules do not run at all (an error is logged once per rule).
     public static var executionTimeLimitAvailable: Bool { ScriptTimeLimit.isAvailable }
 
     /// Script `console.*` output and rule errors. Each call returns a new subscriber stream.
@@ -56,7 +85,7 @@ public final class RuleEngine: Sendable {
         var applied: [String] = []
         var hooks: [String] = []
 
-        for active in snapshot.active where active.matcher.matches(request) {
+        for active in snapshot.active where matches(active, request) {
             let rule = active.rule
             switch rule.kind {
             case .mapLocal:
@@ -65,15 +94,17 @@ public final class RuleEngine: Sendable {
                 return .respond(response, applied: applied + [rule.name])
 
             case .script:
-                guard let host = host(for: active) else { continue }
-                let (loaded, loadError) = await host.loadHooks()
-                guard let loaded else {
-                    emit(rule, .error, loadError ?? "Script failed to load")
+                guard let host = host(for: active, in: snapshot) else { continue }
+                let load = await host.loadHooks()
+                guard let loaded = load.hooks else {
+                    scriptError(rule, load.error ?? "Script failed to load")
+                    if load.timedOut { recordTimeout(active) }
                     continue
                 }
                 if loaded.onRequest {
                     let run = await host.runRequest(request)
-                    if let error = run.error { emit(rule, .error, error) }
+                    if let error = run.error { scriptError(rule, error) }
+                    if run.timedOut { recordTimeout(active) }
                     await sleep(ms: run.delayMs)
                     switch run.value {
                     case .respond(let response):
@@ -102,15 +133,17 @@ public final class RuleEngine: Sendable {
         for id in hooks {
             // Rules switched off or deleted since the request went out are skipped.
             guard let active = snapshot.activeByID[id], active.rule.kind == .script,
-                  let host = host(for: active) else { continue }
-            let (loaded, loadError) = await host.loadHooks()
-            guard let loaded else {
-                emit(active.rule, .error, loadError ?? "Script failed to load")
+                  let host = host(for: active, in: snapshot) else { continue }
+            let load = await host.loadHooks()
+            guard let loaded = load.hooks else {
+                scriptError(active.rule, load.error ?? "Script failed to load")
+                if load.timedOut { recordTimeout(active) }
                 continue
             }
             guard loaded.onResponse else { continue }
             let run = await host.runResponse(request, response)
-            if let error = run.error { emit(active.rule, .error, error) }
+            if let error = run.error { scriptError(active.rule, error) }
+            if run.timedOut { recordTimeout(active) }
             await sleep(ms: run.delayMs)
             if let rewritten = run.value, rewritten != response || run.delayMs > 0 {
                 applied.append(active.rule.name)
@@ -139,9 +172,13 @@ public final class RuleEngine: Sendable {
             definesOnRequest: false, definesOnResponse: false,
             requestOutcome: nil, response: nil, logs: [], error: nil, delayMs: 0
         )
-        let (loaded, loadError) = await host.loadHooks()
-        guard let loaded else {
-            result.error = loadError ?? "Script failed to load"
+        guard scriptsAllowed else {
+            result.error = Self.scriptsUnavailableMessage
+            return result
+        }
+        let load = await host.loadHooks()
+        guard let loaded = load.hooks else {
+            result.error = load.error ?? "Script failed to load"
             result.logs = collected.withLock { $0 }
             return result
         }
@@ -175,42 +212,107 @@ public final class RuleEngine: Sendable {
         return result
     }
 
-    /// Clears `ctx.state` of a script rule (the app's reset button).
+    /// Clears `ctx.state` of a script rule (the app's reset button). A call already running
+    /// cannot write its old state back; the context picks up the empty state before its next call.
     public func resetState(ruleID: String) {
-        let host = hosts.withLock { $0[ruleID] }
-        host?.resetState()
+        let state = slots.withLock { slots -> ScriptState in
+            if let slot = slots[ruleID] { return slot.state }
+            let state = ScriptState()
+            slots[ruleID] = ScriptSlot(host: nil, state: state)
+            return state
+        }
+        state.reset()
     }
 
     // MARK: Internals
 
-    private func host(for active: ActiveRule) -> ScriptHost? {
+    static let scriptsUnavailableMessage = "Scripts are disabled: JavaScriptCore's execution time limit is not available on this system, so a runaway script could not be stopped"
+
+    private func matches(_ active: ActiveRule, _ request: RuleRequest) -> Bool {
+        switch active.matcher.evaluate(request) {
+        case .match: return true
+        case .noMatch: return false
+        case .timedOut:
+            let key = "regex|\(active.rule.id)|\(active.rule.pattern)"
+            if reportOnce(key) {
+                emit(active.rule, .error, "Pattern took longer than 50 ms to match and was skipped for this request. Simplify the pattern (fewer wildcards, no nested repetition)")
+            }
+            return false
+        }
+    }
+
+    /// `true` the first time `key` is seen.
+    private func reportOnce(_ key: String) -> Bool {
+        reportedOnce.withLock { $0.insert(key).inserted }
+    }
+
+    private func host(for active: ActiveRule, in snapshot: RuleSnapshot) -> ScriptHost? {
         let rule = active.rule
+        guard scriptsAllowed else {
+            if reportOnce("unavailable|\(rule.id)") { emit(rule, .error, Self.scriptsUnavailableMessage) }
+            return nil
+        }
         guard let source = active.scriptSource else {
             emit(rule, .error, "Script file missing: \(rule.script?.file ?? "?")")
             return nil
         }
-        return hosts.withLock { hosts -> ScriptHost in
-            if let existing = hosts[rule.id], existing.source == source, existing.ruleName == rule.name, !existing.isPoisoned {
+        guard !isTripped(rule.id, source: source) else { return nil }
+        return slots.withLock { slots -> ScriptHost in
+            let state = slots[rule.id]?.state ?? ScriptState()
+            if let existing = slots[rule.id]?.host, existing.source == source, existing.ruleName == rule.name, !existing.isPoisoned {
                 return existing
             }
-            // New rule, edited source or a stuck context: start a new context, keep ctx.state.
-            let previous = hosts[rule.id]
+            // New rule, edited source or a stuck context: start a new context; ctx.state is per rule ID.
             let host = ScriptHost(
                 ruleID: rule.id,
                 ruleName: rule.name,
                 source: source,
                 fileName: active.contentURL?.path ?? (rule.script?.file ?? "script.js"),
-                initialState: previous?.currentState ?? "{}",
+                state: state,
                 timeLimit: scriptTimeLimit,
                 log: { [weak self] entry in self?.publish(entry) }
             )
-            hosts[rule.id] = host
-            // Drop hosts of rules that no longer exist.
-            let live = Set(snapshotProvider().activeByID.keys)
-            for key in hosts.keys where !live.contains(key) && key != rule.id {
-                hosts.removeValue(forKey: key)
+            slots[rule.id] = ScriptSlot(host: host, state: state)
+            // Forget rules that no longer exist at all (disabled rules keep their state).
+            let known = snapshot.ruleFiles
+            for key in slots.keys where known[key] == nil && key != rule.id {
+                slots.removeValue(forKey: key)
+            }
+            breakers.withLock { breakers in
+                for key in breakers.keys where known[key] == nil { breakers.removeValue(forKey: key) }
             }
             return host
+        }
+    }
+
+    /// A rule switched off by the circuit breaker stays off until its source changes.
+    private func isTripped(_ ruleID: String, source: String) -> Bool {
+        breakers.withLock { breakers in
+            guard let tripped = breakers[ruleID]?.trippedSource else { return false }
+            if tripped == source { return true }
+            breakers[ruleID] = nil
+            return false
+        }
+    }
+
+    private func recordTimeout(_ active: ActiveRule) {
+        guard let source = active.scriptSource else { return }
+        let now = ContinuousClock.now
+        let tripped = breakers.withLock { breakers -> Bool in
+            var breaker = breakers[active.rule.id] ?? Breaker()
+            guard breaker.trippedSource == nil else { return false }
+            breaker.timeouts = breaker.timeouts.filter { now - $0 < Self.breakerWindow } + [now]
+            var tripped = false
+            if breaker.timeouts.count >= Self.breakerThreshold {
+                breaker.timeouts = []
+                breaker.trippedSource = source
+                tripped = true
+            }
+            breakers[active.rule.id] = breaker
+            return tripped
+        }
+        if tripped {
+            emit(active.rule, .error, "Script timed out \(Self.breakerThreshold) times within a minute and is switched off until its file changes")
         }
     }
 
@@ -218,8 +320,13 @@ public final class RuleEngine: Sendable {
         let config = active.rule.mapLocal ?? MapLocalConfig()
         var body = Data()
         if let file = config.bodyFile {
-            if let url = active.contentURL, let data = try? Data(contentsOf: url) {
-                body = data
+            if let url = active.contentURL {
+                switch bodyReader.read(url, inside: active.folderDir) {
+                case .success(let data):
+                    body = data
+                case .failure(let failure):
+                    emit(active.rule, .error, "\(failure.message(file: file)); answering with an empty body")
+                }
             } else {
                 emit(active.rule, .error, "Body file missing: \(file); answering with an empty body")
             }
@@ -231,6 +338,12 @@ public final class RuleEngine: Sendable {
         let capped = min(max(ms, 0), Self.maxDelayMs)
         guard capped > 0 else { return }
         try? await Task.sleep(for: .milliseconds(capped))
+    }
+
+    /// Script errors of a cancelled request (client gone) are not worth a log line.
+    private func scriptError(_ rule: Rule, _ message: String) {
+        guard !Task.isCancelled else { return }
+        emit(rule, .error, message)
     }
 
     private func emit(_ rule: Rule, _ level: RuleLogLevel, _ message: String) {
