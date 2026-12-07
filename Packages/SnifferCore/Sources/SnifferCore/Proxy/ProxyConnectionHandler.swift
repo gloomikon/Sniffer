@@ -532,8 +532,9 @@ extension ProxyConnectionHandler {
     }
 
     static func isValidHeader(name: String, value: String) -> Bool {
-        let tokenCharacters = Set("!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
-        return !name.isEmpty && name.allSatisfy { tokenCharacters.contains($0) }
+        let tokenBytes = Set("!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ".utf8)
+        // Bytes: Character comparison treats look-alikes (KELVIN SIGN == "K") as equal.
+        return !name.isEmpty && name.utf8.allSatisfy { tokenBytes.contains($0) }
             // Scalars, not Characters: "\r\n" is a single Character equal to neither "\r" nor "\n".
             && !value.unicodeScalars.contains(where: { $0 == "\r" || $0 == "\n" || $0 == "\0" })
     }

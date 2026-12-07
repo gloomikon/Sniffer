@@ -54,7 +54,7 @@ struct BodyPreviewTests {
         #expect(parts[0].name == "caption")
         guard case .text(let caption) = parts[0].content else { Issue.record("caption not text"); return }
         #expect(caption == "Hello, plant")
-        guard case .json(let json) = parts[1].content else { Issue.record("meta not JSON"); return }
+        guard case .json(let json, _) = parts[1].content else { Issue.record("meta not JSON"); return }
         #expect(json.contains("\"a\": 1"))
         #expect(parts[2].filename == "leaf.png")
         guard case .image(let image, _) = parts[2].content else { Issue.record("photo not image"); return }
@@ -132,5 +132,11 @@ struct BodyPreviewTests {
         guard case .text(let text) = parts[1].content else { Issue.record("long text part not text"); return }
         #expect(parts[1].isCut)
         #expect(text.hasPrefix("привіт"))
+    }
+
+    @Test func thumbnailsAreDownscaledAndHugeImagesSkipped() throws {
+        let thumb = try #require(BodyFormatter.thumbnail(Self.png, maxPixelSize: 2))
+        #expect(max(thumb.width, thumb.height) <= 2)
+        #expect(BodyFormatter.multipartBoundary("multipart/form-data; boundary=" + String(repeating: "a", count: 71)) == nil)
     }
 }
