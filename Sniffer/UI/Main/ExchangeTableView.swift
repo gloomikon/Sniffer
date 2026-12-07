@@ -341,7 +341,14 @@ struct ExchangeTableView: NSViewRepresentable {
             followArrivals(table, wasAtBottom: wasAtBottom)
         }
 
+        /// Stripes only behind real rows: an empty list shows a plain background under the empty-state text.
+        private func updateStripes(_ table: NSTableView) {
+            let wanted = !rows.isEmpty
+            if table.usesAlternatingRowBackgroundColors != wanted { table.usesAlternatingRowBackgroundColors = wanted }
+        }
+
         private func followArrivals(_ table: NSTableView, wasAtBottom: Bool) {
+            updateStripes(table)
             // An arrival is a new last position in the whole store, not in the filtered rows: widening the
             // filter isn't one. Positions are never reused, so clears and proxy restarts need no reset.
             let newest = parent.storeNewestID
