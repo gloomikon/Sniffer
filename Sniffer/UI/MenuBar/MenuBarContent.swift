@@ -82,7 +82,7 @@ struct MenuBarContent: View {
     }
 }
 
-/// Menu-bar icon: the hedgehog, filled while the system proxy routes traffic through Sniffer.
+/// Menu-bar icon: the hedgehog, full strength while the system proxy routes traffic through Sniffer.
 struct MenuBarLabel: View {
     let model: AppModel
 
