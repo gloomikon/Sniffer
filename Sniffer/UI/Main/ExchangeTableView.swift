@@ -166,6 +166,9 @@ struct ExchangeTableView: NSViewRepresentable {
         weak var table: NSTableView?
         weak var headerMenu: NSMenu?
         private var source: [Exchange] = []
+        /// Positions and stamps that belong to `source` (same generation; `parent` may already be newer).
+        private var sourcePositions: [Int] = []
+        private var sourceStamps: [Int] = []
         private var rows: [Exchange] = []
         /// Positions and stamps of `rows` when they are in arrival order; empty after a sorted reload.
         private var shownPositions: [Int] = []
@@ -240,6 +243,8 @@ struct ExchangeTableView: NSViewRepresentable {
             if force || view.generation != generation {
                 generation = view.generation
                 source = view.rows
+                sourcePositions = view.positions
+                sourceStamps = view.stamps
                 if force || !update(table, positions: view.positions, stamps: view.stamps) {
                     reload(table)
                 }
@@ -250,10 +255,10 @@ struct ExchangeTableView: NSViewRepresentable {
             }
         }
 
-        /// Rows are in arrival order (no sort, or # ascending), so the store's order needs no sorting.
+        /// No column sort: rows stay in the store's arrival order and need no sorting.
+        /// (# ascending is not the same: a slow upload gets its # before a quicker request that arrives first.)
         private func isArrivalOrder(_ descriptors: [NSSortDescriptor]) -> Bool {
-            guard let first = descriptors.first else { return true }
-            return first.key == Column.id.rawValue && first.ascending
+            descriptors.isEmpty
         }
 
         /// Applies a live-traffic change as row inserts, removals and redraws of the changed visible rows,
@@ -294,11 +299,8 @@ struct ExchangeTableView: NSViewRepresentable {
                 table.endUpdates()
             }
             if !changed.isEmpty {
-                let visible = table.rows(in: table.visibleRect)
-                let onScreen = changed.filteredIndexSet { $0 >= visible.location && $0 < visible.location + visible.length }
-                if !onScreen.isEmpty {
-                    table.reloadData(forRowIndexes: onScreen, columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
-                }
+                // All changed rows: AppKit touches only rows it has loaded, including the ones prepared off screen.
+                table.reloadData(forRowIndexes: changed, columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
             }
             syncSelection(scroll: false)
             updatingSelection = false
@@ -311,8 +313,9 @@ struct ExchangeTableView: NSViewRepresentable {
             let wasAtBottom = clip.map { $0.bounds.maxY >= table.bounds.maxY - table.rowHeight * 1.5 } ?? true
             if isArrivalOrder(table.sortDescriptors) {
                 rows = source
-                shownPositions = parent.positions.count == source.count ? parent.positions : []
-                shownStamps = parent.stamps.count == source.count ? parent.stamps : []
+                let consistent = sourcePositions.count == source.count && sourceStamps.count == source.count
+                shownPositions = consistent ? sourcePositions : []
+                shownStamps = consistent ? sourceStamps : []
             } else {
                 rows = sorted(source, by: table.sortDescriptors)
                 shownPositions = []
