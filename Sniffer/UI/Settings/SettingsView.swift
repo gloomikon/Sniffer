@@ -106,12 +106,11 @@ private struct GeneralSettings: View {
 
 private struct AgentSettings: View {
     let model: AppModel
-    @State private var copied = false
+    @State private var client: AgentClient = .claudeCode
 
-    private var command: String {
+    private var serverPath: String {
         let binary = Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/sniffer-mcp").path
-        let path = FileManager.default.fileExists(atPath: binary) ? binary : "/Applications/Sniffer.app/Contents/MacOS/sniffer-mcp"
-        return "claude mcp add sniffer -- \"\(path)\""
+        return FileManager.default.fileExists(atPath: binary) ? binary : "/Applications/Sniffer.app/Contents/MacOS/sniffer-mcp"
     }
 
     var body: some View {
@@ -152,34 +151,91 @@ private struct AgentSettings: View {
                 }
             }
             .disabled(!settings.mcpEnabled)
-            Section("Connect Claude Code") {
+            Section("Connect an Agent") {
                 if !settings.mcpEnabled {
                     Text("Turn on agent access above first.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-                Text("Run this once in Terminal:")
+                Text("Sniffer's MCP server is a stdio program. Any MCP client can run it:")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                HStack(alignment: .top) {
-                    Text(command)
-                        .font(.callout.monospaced())
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Button {
-                        Pasteboard.copy(command)
-                        copied = true
-                    } label: {
-                        Image(systemName: copied ? "checkmark" : "doc.on.doc")
-                    }
-                    .buttonStyle(.borderless)
-                    .help("Copy command")
-                    .accessibilityLabel("Copy command")
+                CopyableSnippet(text: serverPath, help: "Copy server path")
+                Picker("Client", selection: $client) {
+                    ForEach(AgentClient.allCases) { Text($0.title).tag($0) }
                 }
-                .opacity(settings.mcpEnabled ? 1 : 0.45)
+                Text(client.hint)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                CopyableSnippet(text: client.snippet(path: serverPath), help: "Copy")
             }
+            .opacity(settings.mcpEnabled ? 1 : 0.45)
         }
         .formStyle(.grouped)
+    }
+}
+
+/// MCP clients with a known setup command; `.json` covers the rest (Cursor, Windsurf, Zed, …).
+private enum AgentClient: String, CaseIterable, Identifiable {
+    case claudeCode, codex, gemini, json
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .claudeCode: "Claude Code"
+        case .codex: "Codex"
+        case .gemini: "Gemini CLI"
+        case .json: "Other (JSON)"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .claudeCode, .codex, .gemini: "Run this once in Terminal:"
+        case .json: "Add this to the client's MCP config (Cursor: ~/.cursor/mcp.json; others use the same shape):"
+        }
+    }
+
+    func snippet(path: String) -> String {
+        switch self {
+        case .claudeCode: "claude mcp add sniffer -- \"\(path)\""
+        case .codex: "codex mcp add sniffer -- \"\(path)\""
+        case .gemini: "gemini mcp add sniffer \"\(path)\""
+        case .json:
+            """
+            {
+              "mcpServers": {
+                "sniffer": { "command": "\(path)" }
+              }
+            }
+            """
+        }
+    }
+}
+
+private struct CopyableSnippet: View {
+    let text: String
+    let help: String
+    @State private var copied = false
+
+    var body: some View {
+        HStack(alignment: .top) {
+            Text(text)
+                .font(.callout.monospaced())
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                Pasteboard.copy(text)
+                copied = true
+            } label: {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+            }
+            .buttonStyle(.borderless)
+            .help(help)
+            .accessibilityLabel(help)
+        }
+        .onChange(of: text) { copied = false }
     }
 }
 
