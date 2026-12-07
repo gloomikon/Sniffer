@@ -19,9 +19,17 @@ enum AppIcons {
         return image
     }()
 
+    /// Bitmaps are drawn in one appearance: start over when Light/Dark changes (icons have dark variants).
+    private static var cachedAppearance: NSAppearance.Name?
+
     static func icon(for client: Client?) -> NSImage {
         guard let client else { return unknown }
         let path = client.executablePath
+        let appearance = NSApp?.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua])
+        if appearance != cachedAppearance {
+            cache.removeAll()
+            cachedAppearance = appearance
+        }
         if let cached = cache[path] { return cached }
         let image = rasterized(load(path) ?? generic)
         cache[path] = image
@@ -33,7 +41,7 @@ enum AppIcons {
     private static func rasterized(_ image: NSImage) -> NSImage {
         let pixels = 32
         guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8,
-                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .calibratedRGB,
                                          bytesPerRow: 0, bitsPerPixel: 0) else {
             image.size = NSSize(width: 16, height: 16)
             return image
@@ -42,7 +50,8 @@ enum AppIcons {
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
         NSGraphicsContext.current?.imageInterpolation = .high
-        image.draw(in: NSRect(x: 0, y: 0, width: 16, height: 16), from: .zero, operation: .copy, fraction: 1)
+        let draw = { image.draw(in: NSRect(x: 0, y: 0, width: 16, height: 16), from: .zero, operation: .copy, fraction: 1) }
+        if let appearance = NSApp?.effectiveAppearance { appearance.performAsCurrentDrawingAppearance(draw) } else { draw() }
         NSGraphicsContext.restoreGraphicsState()
         let bitmap = NSImage(size: NSSize(width: 16, height: 16))
         bitmap.addRepresentation(rep)

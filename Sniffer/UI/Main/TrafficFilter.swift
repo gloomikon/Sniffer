@@ -360,7 +360,8 @@ final class TrafficListModel {
                 }.value
                 self.rows = rows
                 self.positions = positions
-                stamps = (nextStamp..<(nextStamp + rows.count)).map { $0 }
+                let base = nextStamp + 1   // past every stamp merge() handed out
+                stamps = rows.indices.map { base + $0 }
                 nextStamp += rows.count
                 anyRules = rows.contains { !$0.appliedRules.isEmpty }
                 pruneDropped()
