@@ -23,10 +23,30 @@ enum AppIcons {
         guard let client else { return unknown }
         let path = client.executablePath
         if let cached = cache[path] { return cached }
-        let image = load(path) ?? generic
-        image.size = NSSize(width: 16, height: 16)
+        let image = rasterized(load(path) ?? generic)
         cache[path] = image
         return image
+    }
+
+    /// A plain 16 pt bitmap (32 px). Icons from NSWorkspace are lazy icon-service images: every assignment
+    /// to a table cell's image view re-resolved them, which showed up in scrolling profiles.
+    private static func rasterized(_ image: NSImage) -> NSImage {
+        let pixels = 32
+        guard let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: pixels, pixelsHigh: pixels, bitsPerSample: 8,
+                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                         bytesPerRow: 0, bitsPerPixel: 0) else {
+            image.size = NSSize(width: 16, height: 16)
+            return image
+        }
+        rep.size = NSSize(width: 16, height: 16)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSGraphicsContext.current?.imageInterpolation = .high
+        image.draw(in: NSRect(x: 0, y: 0, width: 16, height: 16), from: .zero, operation: .copy, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        let bitmap = NSImage(size: NSSize(width: 16, height: 16))
+        bitmap.addRepresentation(rep)
+        return bitmap
     }
 
     /// Walks up from the executable to every enclosing `.app`, innermost first.

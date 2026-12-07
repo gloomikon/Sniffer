@@ -160,6 +160,8 @@ private struct TrafficTable: View {
     var body: some View {
         ExchangeTableView(
             rows: list.rows,
+            positions: list.positions,
+            stamps: list.stamps,
             generation: list.generation,
             autoSelect: autoSelect,
             storeNewestID: list.newestID,
