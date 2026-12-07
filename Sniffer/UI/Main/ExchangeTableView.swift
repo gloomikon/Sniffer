@@ -293,10 +293,23 @@ struct ExchangeTableView: NSViewRepresentable {
             shownStamps = stamps
             updatingSelection = true
             if !removed.isEmpty || !inserted.isEmpty {
+                // Rows removed or inserted above the first visible one would slide the content under the reader
+                // (the store trims the oldest rows at its cap): shift the scroll position by the same amount.
+                let firstVisible = table.rows(in: table.visibleRect).location
+                let removedAbove = removed.count(in: 0..<max(firstVisible, 0))
                 table.beginUpdates()
                 if !removed.isEmpty { table.removeRows(at: removed, withAnimation: []) }
                 if !inserted.isEmpty { table.insertRows(at: inserted, withAnimation: []) }
                 table.endUpdates()
+                let newFirst = firstVisible - removedAbove
+                let insertedAbove = inserted.count(in: 0..<max(newFirst, 0))
+                let shift = insertedAbove - removedAbove
+                if shift != 0, !wasAtBottom, let clip {
+                    var origin = clip.bounds.origin
+                    origin.y = max(0, origin.y + CGFloat(shift) * (table.rowHeight + table.intercellSpacing.height))
+                    clip.scroll(to: origin)
+                    table.enclosingScrollView?.reflectScrolledClipView(clip)
+                }
             }
             if !changed.isEmpty {
                 // All changed rows: AppKit touches only rows it has loaded, including the ones prepared off screen.
