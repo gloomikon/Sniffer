@@ -280,7 +280,11 @@ final class TrafficListModel {
     private(set) var newestID = 0
     private(set) var newestPosition = -1
 
-    @ObservationIgnored private var positions: [Int] = []
+    /// Arrival position of each row (ascending) and a stamp that changes whenever that row's content does:
+    /// the table diffs them to insert, remove and redraw only what changed.
+    @ObservationIgnored private(set) var positions: [Int] = []
+    @ObservationIgnored private(set) var stamps: [Int] = []
+    @ObservationIgnored private var nextStamp = 0
     @ObservationIgnored private var store: TrafficStore?
     @ObservationIgnored private var filter = TrafficFilter()
     @ObservationIgnored private var filterChanged = true
@@ -356,6 +360,8 @@ final class TrafficListModel {
                 }.value
                 self.rows = rows
                 self.positions = positions
+                stamps = (nextStamp..<(nextStamp + rows.count)).map { $0 }
+                nextStamp += rows.count
                 anyRules = rows.contains { !$0.appliedRules.isEmpty }
                 pruneDropped()
                 generation += 1
@@ -367,18 +373,23 @@ final class TrafficListModel {
     private func merge(appended: [(Exchange, ExchangeMeta)], updated: [(Exchange, ExchangeMeta, Bool)]) {
         var rows = self.rows
         var positions = self.positions
+        var stamps = self.stamps
         var changed = false
+        func stamp() -> Int { nextStamp += 1; return nextStamp }
         for (exchange, meta, matches) in updated {
             let index = Self.lowerBound(positions, meta.position)
             let present = index < positions.count && positions[index] == meta.position
             if present, matches {
                 rows[index] = exchange
+                stamps[index] = stamp()
             } else if present {
                 rows.remove(at: index)
                 positions.remove(at: index)
+                stamps.remove(at: index)
             } else if matches {
                 rows.insert(exchange, at: index)
                 positions.insert(meta.position, at: index)
+                stamps.insert(stamp(), at: index)
             } else {
                 continue
             }
@@ -389,9 +400,11 @@ final class TrafficListModel {
             let index = Self.lowerBound(positions, meta.position)
             if index < positions.count, positions[index] == meta.position {
                 rows[index] = exchange
+                stamps[index] = stamp()
             } else {
                 rows.insert(exchange, at: index)
                 positions.insert(meta.position, at: index)
+                stamps.insert(stamp(), at: index)
             }
             if !exchange.appliedRules.isEmpty { anyRules = true }
             changed = true
@@ -399,6 +412,7 @@ final class TrafficListModel {
         if changed {
             self.rows = rows
             self.positions = positions
+            self.stamps = stamps
         }
         if pruneDropped() || changed { generation += 1 }
     }
@@ -411,6 +425,7 @@ final class TrafficListModel {
         guard cut > 0 else { return false }
         rows.removeFirst(cut)
         positions.removeFirst(cut)
+        stamps.removeFirst(cut)
         return true
     }
 

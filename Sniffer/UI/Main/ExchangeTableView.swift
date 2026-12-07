@@ -7,6 +7,9 @@ import SwiftUI
 /// Columns: state dot, #, URL, Client, Method, Status, Time, Duration, Request, Response, SSL, Edited, Comment.
 struct ExchangeTableView: NSViewRepresentable {
     let rows: [Exchange]
+    /// Parallel to `rows`: arrival positions (ascending) and content stamps, for incremental updates.
+    let positions: [Int]
+    let stamps: [Int]
     let generation: Int
     /// Select the newest request whenever one arrives.
     let autoSelect: Bool
@@ -164,6 +167,9 @@ struct ExchangeTableView: NSViewRepresentable {
         weak var headerMenu: NSMenu?
         private var source: [Exchange] = []
         private var rows: [Exchange] = []
+        /// Positions and stamps of `rows` when they are in arrival order; empty after a sorted reload.
+        private var shownPositions: [Int] = []
+        private var shownStamps: [Int] = []
         private var generation = -1
         private var updatingSelection = false
         private var applyScheduled = false
@@ -234,7 +240,9 @@ struct ExchangeTableView: NSViewRepresentable {
             if force || view.generation != generation {
                 generation = view.generation
                 source = view.rows
-                reload(table)
+                if force || !update(table, positions: view.positions, stamps: view.stamps) {
+                    reload(table)
+                }
             } else {
                 updatingSelection = true
                 syncSelection(scroll: true)
@@ -242,14 +250,82 @@ struct ExchangeTableView: NSViewRepresentable {
             }
         }
 
+        /// Rows are in arrival order (no sort, or # ascending), so the store's order needs no sorting.
+        private func isArrivalOrder(_ descriptors: [NSSortDescriptor]) -> Bool {
+            guard let first = descriptors.first else { return true }
+            return first.key == Column.id.rawValue && first.ascending
+        }
+
+        /// Applies a live-traffic change as row inserts, removals and redraws of the changed visible rows,
+        /// instead of rebuilding every visible row (65–75 ms per reload, ten times a second, made scrolling stutter).
+        /// Returns false when a full reload is needed instead.
+        private func update(_ table: NSTableView, positions: [Int], stamps: [Int]) -> Bool {
+            guard isArrivalOrder(table.sortDescriptors), !shownPositions.isEmpty || rows.isEmpty,
+                  positions.count == source.count, stamps.count == source.count,
+                  shownPositions.count == rows.count else { return false }
+            var removed = IndexSet()
+            var inserted = IndexSet()
+            var changed = IndexSet()
+            var old = 0
+            var new = 0
+            while old < shownPositions.count || new < positions.count {
+                if new == positions.count || (old < shownPositions.count && shownPositions[old] < positions[new]) {
+                    removed.insert(old); old += 1
+                } else if old == shownPositions.count || positions[new] < shownPositions[old] {
+                    inserted.insert(new); new += 1
+                } else {
+                    if shownStamps[old] != stamps[new] { changed.insert(new) }
+                    old += 1; new += 1
+                }
+            }
+            // A big change (filter-like) redraws faster in one go.
+            if removed.count + inserted.count > 2_000 { return false }
+
+            let clip = table.enclosingScrollView?.contentView
+            let wasAtBottom = clip.map { $0.bounds.maxY >= table.bounds.maxY - table.rowHeight * 1.5 } ?? true
+            rows = source
+            shownPositions = positions
+            shownStamps = stamps
+            updatingSelection = true
+            if !removed.isEmpty || !inserted.isEmpty {
+                table.beginUpdates()
+                if !removed.isEmpty { table.removeRows(at: removed, withAnimation: []) }
+                if !inserted.isEmpty { table.insertRows(at: inserted, withAnimation: []) }
+                table.endUpdates()
+            }
+            if !changed.isEmpty {
+                let visible = table.rows(in: table.visibleRect)
+                let onScreen = changed.filteredIndexSet { $0 >= visible.location && $0 < visible.location + visible.length }
+                if !onScreen.isEmpty {
+                    table.reloadData(forRowIndexes: onScreen, columnIndexes: IndexSet(integersIn: 0..<table.numberOfColumns))
+                }
+            }
+            syncSelection(scroll: false)
+            updatingSelection = false
+            followArrivals(table, wasAtBottom: wasAtBottom)
+            return true
+        }
+
         private func reload(_ table: NSTableView) {
             let clip = table.enclosingScrollView?.contentView
             let wasAtBottom = clip.map { $0.bounds.maxY >= table.bounds.maxY - table.rowHeight * 1.5 } ?? true
-            rows = sorted(source, by: table.sortDescriptors)
+            if isArrivalOrder(table.sortDescriptors) {
+                rows = source
+                shownPositions = parent.positions.count == source.count ? parent.positions : []
+                shownStamps = parent.stamps.count == source.count ? parent.stamps : []
+            } else {
+                rows = sorted(source, by: table.sortDescriptors)
+                shownPositions = []
+                shownStamps = []
+            }
             updatingSelection = true
             table.reloadData()
             syncSelection(scroll: false)
             updatingSelection = false
+            followArrivals(table, wasAtBottom: wasAtBottom)
+        }
+
+        private func followArrivals(_ table: NSTableView, wasAtBottom: Bool) {
             // An arrival is a new last position in the whole store, not in the filtered rows: widening the
             // filter isn't one. Positions are never reused, so clears and proxy restarts need no reset.
             let newest = parent.storeNewestID
