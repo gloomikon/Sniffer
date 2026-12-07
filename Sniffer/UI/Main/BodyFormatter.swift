@@ -46,6 +46,10 @@ nonisolated struct MultipartPart: Identifiable, Sendable {
     let contentType: String?
     let size: Int
     let content: Content
+    /// The part's own header block, as sent.
+    var headerText: String = ""
+    /// True when the preview shows only the start of the part.
+    var isCut = false
 }
 
 /// One row of the JSON tree.
@@ -87,6 +91,7 @@ nonisolated enum BodyFormatter {
            let boundary = multipartBoundary(rawType),
            let parts = multipartParts(data, boundary: boundary), !parts.isEmpty {
             if body.isTruncated { notes.append("Parts past the captured bytes are missing.") }
+            if parts.count >= multipartPartLimit { notes.append("Showing the first \(multipartPartLimit) parts.") }
             return .multipart(parts, notes: notes)
         }
         if contentType.hasPrefix("image/") || looksLikeImage(data),
@@ -254,6 +259,7 @@ nonisolated enum BodyFormatter {
     }
 
     static let multipartPartLimit = 200
+    static let partPreviewLimit = 64 * 1024
 
     /// Splits a multipart body into parts. Nil when no delimiter is found.
     static func multipartParts(_ data: Data, boundary: String) -> [MultipartPart]? {
@@ -288,8 +294,16 @@ nonisolated enum BodyFormatter {
             }
             guard end >= cursor else { continue }
             let partBytes = Array(bytes[cursor..<end])
-            let headerEnd = indexOf([0x0D, 0x0A, 0x0D, 0x0A], in: partBytes, from: 0).map { ($0, 4) }
-                ?? indexOf([0x0A, 0x0A], in: partBytes, from: 0).map { ($0, 2) }
+            // A part may have no headers: then the blank line comes first.
+            let headerEnd: (Int, Int)?
+            if partBytes.starts(with: [0x0D, 0x0A]) {
+                headerEnd = (0, 2)
+            } else if partBytes.first == 0x0A {
+                headerEnd = (0, 1)
+            } else {
+                headerEnd = indexOf([0x0D, 0x0A, 0x0D, 0x0A], in: partBytes, from: 0).map { ($0, 4) }
+                    ?? indexOf([0x0A, 0x0A], in: partBytes, from: 0).map { ($0, 2) }
+            }
             let headerText: String
             let payload: Data
             if let (position, length) = headerEnd {
@@ -308,19 +322,13 @@ nonisolated enum BodyFormatter {
     /// Text form of the parts for the Raw tab: headers kept, binary payloads replaced by a placeholder.
     static func multipartSummary(_ parts: [MultipartPart]) -> String {
         parts.map { part in
-            var head: [String] = []
-            var disposition = "Content-Disposition: form-data"
-            if let name = part.name { disposition += "; name=\"\(name)\"" }
-            if let filename = part.filename { disposition += "; filename=\"\(filename)\"" }
-            head.append(disposition)
-            if let type = part.contentType { head.append("Content-Type: \(type)") }
             let payload: String
             switch part.content {
             case .text(let text), .json(let text): payload = text
             case .image(_, let description): payload = "[Image: \(description)]"
             case .binary: payload = "[Binary, \(format(part.size))]"
             }
-            return "--- part \(part.id + 1)\n" + head.joined(separator: "\n") + "\n\n" + payload
+            return "--- part \(part.id + 1)\n" + part.headerText + "\n\n" + payload + (part.isCut ? "\n[…]" : "")
         }.joined(separator: "\n\n")
     }
 
@@ -341,19 +349,34 @@ nonisolated enum BodyFormatter {
             }
         }
         let type = contentType?.lowercased() ?? ""
+        let limit = partPreviewLimit
         let content: MultipartPart.Content
+        var isCut = false
         if type.hasPrefix("image/") || looksLikeImage(payload), let description = imageDescription(payload) {
             content = .image(payload, description: description)
         } else if (type.contains("json") || payload.first == UInt8(ascii: "{") || payload.first == UInt8(ascii: "[")),
                   (try? JSONSerialization.jsonObject(with: payload, options: [.fragmentsAllowed])) != nil {
-            content = .json(prettyJSON(payload, limit: 64 * 1024))
-        } else if let text = String(data: payload.prefix(64 * 1024), encoding: .utf8),
-                  !text.contains("\u{0}") {
-            content = .text(text)
+            let pretty = prettyJSON(payload, limit: limit)
+            isCut = pretty.utf8.count >= limit
+            content = .json(pretty)
+        } else if !payload.prefix(limit).contains(0), type.hasPrefix("text/") || isUTF8Start(payload.prefix(4096)) {
+            // Decoding (not String(data:encoding:)) so a cut in the middle of a character doesn't turn the part into "binary".
+            isCut = payload.count > limit
+            content = .text(String(decoding: payload.prefix(limit), as: UTF8.self))
         } else {
             content = .binary
         }
-        return MultipartPart(id: id, name: name, filename: filename, contentType: contentType, size: payload.count, content: content)
+        return MultipartPart(id: id, name: name, filename: filename, contentType: contentType, size: payload.count,
+                             content: content, headerText: headerText, isCut: isCut)
+    }
+
+    /// Valid UTF-8, allowing the sample to end in the middle of a character.
+    private static func isUTF8Start(_ sample: Data) -> Bool {
+        if sample.isEmpty { return true }
+        for drop in 0...min(3, sample.count - 1) where String(data: sample.dropLast(drop), encoding: .utf8) != nil {
+            return true
+        }
+        return false
     }
 
     private static func dispositionParameter(_ parameter: String, in value: String) -> String? {

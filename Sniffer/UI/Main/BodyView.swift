@@ -65,6 +65,7 @@ struct BodyView: View {
                 CodeTextView(hex, wrapsLines: false, accessibilityLabel: "Body in hex")
             case .multipart(let parts, _):
                 MultipartView(parts: parts)
+                    .id(key)
             }
             ForEach(presentation.notes, id: \.self) { note in
                 Text(note)
@@ -208,8 +209,11 @@ private struct MultipartPartCard: View {
                     .textSelection(.enabled)
                     .lineLimit(40)
             case .json(let text):
-                CodeTextView(text, language: .json, accessibilityLabel: "JSON part")
-                    .frame(minHeight: 60, idealHeight: min(CGFloat(text.split(separator: "\n").count) * 17 + 16, 320), maxHeight: 320)
+                // Plain SwiftUI text, not a nested scroll view: the page scrolls as one.
+                Text(SyntaxHighlighter.attributed(text, language: .json))
+                    .font(.callout.monospaced())
+                    .textSelection(.enabled)
+                    .lineLimit(60)
             case .image(let data, let description):
                 VStack(alignment: .leading, spacing: 4) {
                     if let image {
@@ -227,6 +231,11 @@ private struct MultipartPartCard: View {
             case .binary:
                 Text("Binary data, \(BodyFormatter.format(part.size))")
                     .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if part.isCut {
+                Text("Showing the start of this part.")
+                    .font(.caption)
                     .foregroundStyle(.secondary)
             }
         }

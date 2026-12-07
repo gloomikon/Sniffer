@@ -16,7 +16,7 @@ enum SyntaxLanguage {
 /// Not a parser: it only needs to look right, and must stay fast on multi-megabyte bodies.
 enum SyntaxHighlighter {
     /// Bigger texts stay plain: coloring a huge body costs more than it helps.
-    static let maxLength = 2_000_000
+    static let maxLength = 1_000_000
 
     enum Role { case key, string, number, literal, keyword, comment, punctuation }
 
@@ -47,17 +47,26 @@ enum SyntaxHighlighter {
         }
     }
 
-    /// Colors the whole storage. Resets the foreground first, so it can run again after an edit.
-    static func apply(_ language: SyntaxLanguage, to storage: NSTextStorage) {
+    /// Colors the whole storage. Always resets the foreground first (also when the text is too big to color),
+    /// so it can run again after an edit and never leaves a stale color behind.
+    static func apply(_ language: SyntaxLanguage?, to storage: NSTextStorage) {
         let length = storage.length
-        guard length > 0, length <= maxLength else { return }
-        let text = storage.string as NSString
+        guard length > 0 else { return }
         storage.beginEditing()
         storage.addAttribute(.foregroundColor, value: NSColor.labelColor, range: NSRange(location: 0, length: length))
-        for (range, role) in tokens(language, in: text) {
-            storage.addAttribute(.foregroundColor, value: color(for: role), range: range)
+        if let language, length <= maxLength {
+            for (range, role) in tokens(language, in: storage.string as NSString) {
+                storage.addAttribute(.foregroundColor, value: color(for: role), range: range)
+            }
         }
         storage.endEditing()
+    }
+
+    /// A colored AttributedString for short SwiftUI previews (multipart parts).
+    static func attributed(_ text: String, language: SyntaxLanguage) -> AttributedString {
+        let storage = NSTextStorage(string: text)
+        apply(language, to: storage)
+        return (try? AttributedString(storage, including: \.appKit)) ?? AttributedString(text)
     }
 
     static func tokens(_ language: SyntaxLanguage, in text: NSString) -> [(NSRange, Role)] {

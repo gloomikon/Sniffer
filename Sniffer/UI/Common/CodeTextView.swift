@@ -62,9 +62,10 @@ struct CodeTextView: NSViewRepresentable {
         textView.textContainerInset = NSSize(width: 6, height: 6)
         textView.setAccessibilityLabel(accessibilityLabel)
         applyWrapping(to: textView, in: scrollView)
+        context.coordinator.language = language
+        textView.typingAttributes[.foregroundColor] = NSColor.labelColor
         textView.string = text
         context.coordinator.shown = text
-        context.coordinator.language = language
         context.coordinator.highlight(textView)
         textView.isEditable = isEditable
         textView.isSelectable = true
@@ -79,6 +80,7 @@ struct CodeTextView: NSViewRepresentable {
         context.coordinator.language = language
         if context.coordinator.shown != text {
             let selection = textView.selectedRanges
+            textView.typingAttributes[.foregroundColor] = NSColor.labelColor
             textView.string = text
             context.coordinator.shown = text
             context.coordinator.highlight(textView)
@@ -114,12 +116,10 @@ struct CodeTextView: NSViewRepresentable {
         }
 
         func highlight(_ textView: NSTextView) {
+            // Typed (and assigned) text takes its color from typingAttributes: keep that neutral.
+            textView.typingAttributes[.foregroundColor] = NSColor.labelColor
             guard let storage = textView.textStorage else { return }
-            if let language {
-                SyntaxHighlighter.apply(language, to: storage)
-            } else if storage.length > 0 {
-                storage.addAttribute(.foregroundColor, value: NSColor.labelColor, range: NSRange(location: 0, length: storage.length))
-            }
+            SyntaxHighlighter.apply(language, to: storage)
         }
 
         func textDidChange(_ notification: Notification) {
@@ -127,8 +127,10 @@ struct CodeTextView: NSViewRepresentable {
             shown = textView.string
             text.wrappedValue = shown
             // Re-color while typing; editors hold scripts and hand-written bodies, small enough for a full pass.
-            if language != nil, textView.textStorage.map({ $0.length <= 200_000 }) ?? false {
+            if textView.textStorage.map({ $0.length <= 200_000 }) ?? false {
                 highlight(textView)
+            } else {
+                textView.typingAttributes[.foregroundColor] = NSColor.labelColor
             }
         }
     }
