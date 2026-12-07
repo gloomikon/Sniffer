@@ -11,7 +11,7 @@ struct ScriptingHelpView: View {
     }()
 
     var body: some View {
-        CodeTextView(Self.text, accessibilityLabel: "Scripting help")
+        CodeTextView(Self.text, language: .javascript, accessibilityLabel: "Scripting help")
     }
 }
 

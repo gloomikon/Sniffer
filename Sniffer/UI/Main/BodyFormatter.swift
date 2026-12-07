@@ -10,11 +10,14 @@ nonisolated enum BodyPresentation: Sendable {
     case text(String, notes: [String])
     case image(Data, description: String, notes: [String])
     case binary(hex: String, notes: [String])
+    /// multipart/form-data (or another multipart type): each part with its own preview.
+    case multipart([MultipartPart], notes: [String])
 
     var notes: [String] {
         switch self {
         case .empty: []
-        case .json(_, _, let notes), .text(_, let notes), .image(_, _, let notes), .binary(_, let notes): notes
+        case .json(_, _, let notes), .text(_, let notes), .image(_, _, let notes), .binary(_, let notes),
+             .multipart(_, let notes): notes
         }
     }
 
@@ -25,6 +28,24 @@ nonisolated enum BodyPresentation: Sendable {
         default: nil
         }
     }
+}
+
+/// One part of a multipart body.
+nonisolated struct MultipartPart: Identifiable, Sendable {
+    enum Content: Sendable {
+        case text(String)
+        case json(String)
+        case image(Data, description: String)
+        case binary
+    }
+
+    let id: Int
+    /// The form field name (`Content-Disposition: form-data; name="…"`).
+    let name: String?
+    let filename: String?
+    let contentType: String?
+    let size: Int
+    let content: Content
 }
 
 /// One row of the JSON tree.
@@ -61,6 +82,13 @@ nonisolated enum BodyFormatter {
         }
         let contentType = ExchangeFormatting.header("Content-Type", in: headers)?.lowercased() ?? ""
 
+        if contentType.hasPrefix("multipart/"),
+           let rawType = ExchangeFormatting.header("Content-Type", in: headers),
+           let boundary = multipartBoundary(rawType),
+           let parts = multipartParts(data, boundary: boundary), !parts.isEmpty {
+            if body.isTruncated { notes.append("Parts past the captured bytes are missing.") }
+            return .multipart(parts, notes: notes)
+        }
         if contentType.hasPrefix("image/") || looksLikeImage(data),
            let description = imageDescription(data) {
             return .image(data, description: description, notes: notes)
@@ -209,6 +237,150 @@ nonisolated enum BodyFormatter {
         default:
             return JSONNode(id: id, key: key, value: String(describing: value), isContainer: false, children: nil)
         }
+    }
+
+    // MARK: Multipart
+
+    /// The `boundary` parameter of a multipart Content-Type (case kept: boundaries are case-sensitive).
+    static func multipartBoundary(_ contentType: String) -> String? {
+        for parameter in contentType.split(separator: ";").dropFirst() {
+            let pair = parameter.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard pair.count == 2, pair[0].lowercased() == "boundary" else { continue }
+            var value = pair[1]
+            if value.hasPrefix("\""), value.hasSuffix("\""), value.count >= 2 { value = String(value.dropFirst().dropLast()) }
+            return value.isEmpty || value.count > 200 ? nil : value
+        }
+        return nil
+    }
+
+    static let multipartPartLimit = 200
+
+    /// Splits a multipart body into parts. Nil when no delimiter is found.
+    static func multipartParts(_ data: Data, boundary: String) -> [MultipartPart]? {
+        let delimiter = Data("--\(boundary)".utf8)
+        let bytes = [UInt8](data)
+        var starts: [Int] = []       // index just past each delimiter
+        var search = 0
+        let pattern = [UInt8](delimiter)
+        while search + pattern.count <= bytes.count {
+            guard let found = indexOf(pattern, in: bytes, from: search) else { break }
+            // A delimiter starts the body or follows CRLF / LF.
+            if found == 0 || bytes[found - 1] == 0x0A {
+                starts.append(found)
+            }
+            search = found + pattern.count
+        }
+        guard !starts.isEmpty else { return nil }
+        var parts: [MultipartPart] = []
+        for (index, start) in starts.enumerated() {
+            var cursor = start + pattern.count
+            // "--" after the delimiter closes the body.
+            if cursor + 1 < bytes.count, bytes[cursor] == 0x2D, bytes[cursor + 1] == 0x2D { break }
+            // Skip the rest of the delimiter line.
+            while cursor < bytes.count, bytes[cursor] != 0x0A { cursor += 1 }
+            cursor += 1
+            guard cursor <= bytes.count else { break }
+            var end = index + 1 < starts.count ? starts[index + 1] : bytes.count
+            // Drop the CRLF that belongs to the next delimiter.
+            if end > cursor, end < bytes.count || index + 1 < starts.count {
+                if end - 1 >= cursor, bytes[end - 1] == 0x0A { end -= 1 }
+                if end - 1 >= cursor, bytes[end - 1] == 0x0D { end -= 1 }
+            }
+            guard end >= cursor else { continue }
+            let partBytes = Array(bytes[cursor..<end])
+            let headerEnd = indexOf([0x0D, 0x0A, 0x0D, 0x0A], in: partBytes, from: 0).map { ($0, 4) }
+                ?? indexOf([0x0A, 0x0A], in: partBytes, from: 0).map { ($0, 2) }
+            let headerText: String
+            let payload: Data
+            if let (position, length) = headerEnd {
+                headerText = String(decoding: partBytes[0..<position], as: UTF8.self)
+                payload = Data(partBytes[(position + length)...])
+            } else {
+                headerText = ""
+                payload = Data(partBytes)
+            }
+            parts.append(part(id: parts.count, headerText: headerText, payload: payload))
+            if parts.count >= multipartPartLimit { break }
+        }
+        return parts
+    }
+
+    /// Text form of the parts for the Raw tab: headers kept, binary payloads replaced by a placeholder.
+    static func multipartSummary(_ parts: [MultipartPart]) -> String {
+        parts.map { part in
+            var head: [String] = []
+            var disposition = "Content-Disposition: form-data"
+            if let name = part.name { disposition += "; name=\"\(name)\"" }
+            if let filename = part.filename { disposition += "; filename=\"\(filename)\"" }
+            head.append(disposition)
+            if let type = part.contentType { head.append("Content-Type: \(type)") }
+            let payload: String
+            switch part.content {
+            case .text(let text), .json(let text): payload = text
+            case .image(_, let description): payload = "[Image: \(description)]"
+            case .binary: payload = "[Binary, \(format(part.size))]"
+            }
+            return "--- part \(part.id + 1)\n" + head.joined(separator: "\n") + "\n\n" + payload
+        }.joined(separator: "\n\n")
+    }
+
+    private static func part(id: Int, headerText: String, payload: Data) -> MultipartPart {
+        var name: String?
+        var filename: String?
+        var contentType: String?
+        for line in headerText.split(whereSeparator: \.isNewline) {  // "\r\n" is one Character
+            let pair = line.split(separator: ":", maxSplits: 1)
+            guard pair.count == 2 else { continue }
+            let field = pair[0].trimmingCharacters(in: .whitespaces).lowercased()
+            let value = pair[1].trimmingCharacters(in: .whitespaces)
+            if field == "content-type" {
+                contentType = value
+            } else if field == "content-disposition" {
+                name = dispositionParameter("name", in: value)
+                filename = dispositionParameter("filename", in: value)
+            }
+        }
+        let type = contentType?.lowercased() ?? ""
+        let content: MultipartPart.Content
+        if type.hasPrefix("image/") || looksLikeImage(payload), let description = imageDescription(payload) {
+            content = .image(payload, description: description)
+        } else if (type.contains("json") || payload.first == UInt8(ascii: "{") || payload.first == UInt8(ascii: "[")),
+                  (try? JSONSerialization.jsonObject(with: payload, options: [.fragmentsAllowed])) != nil {
+            content = .json(prettyJSON(payload, limit: 64 * 1024))
+        } else if let text = String(data: payload.prefix(64 * 1024), encoding: .utf8),
+                  !text.contains("\u{0}") {
+            content = .text(text)
+        } else {
+            content = .binary
+        }
+        return MultipartPart(id: id, name: name, filename: filename, contentType: contentType, size: payload.count, content: content)
+    }
+
+    private static func dispositionParameter(_ parameter: String, in value: String) -> String? {
+        for piece in value.split(separator: ";").dropFirst() {
+            let pair = piece.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard pair.count == 2, pair[0].lowercased() == parameter else { continue }
+            var result = pair[1]
+            if result.hasPrefix("\""), result.hasSuffix("\""), result.count >= 2 { result = String(result.dropFirst().dropLast()) }
+            return result
+        }
+        return nil
+    }
+
+    private static func indexOf(_ pattern: [UInt8], in bytes: [UInt8], from start: Int) -> Int? {
+        guard !pattern.isEmpty, bytes.count >= pattern.count else { return nil }
+        let first = pattern[0]
+        var i = start
+        let last = bytes.count - pattern.count
+        while i <= last {
+            if bytes[i] == first {
+                var match = true
+                for k in 1..<pattern.count where bytes[i + k] != pattern[k] { match = false; break }
+                if match { return i }
+            }
+            i += 1
+        }
+        return nil
     }
 
     // MARK: Images

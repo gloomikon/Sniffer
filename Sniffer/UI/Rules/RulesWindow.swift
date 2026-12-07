@@ -641,7 +641,9 @@ private struct AgentRuleConfirmation: View {
                 }
             }
             Text(rule.kind == .script ? "Script" : "Body").font(.headline)
-            CodeTextView(source.isEmpty ? "(empty)" : source, wrapsLines: false, accessibilityLabel: "Rule content")
+            CodeTextView(source.isEmpty ? "(empty)" : source, wrapsLines: false,
+                         language: rule.kind == .script ? .javascript : SyntaxLanguage.guessJSON(source),
+                         accessibilityLabel: "Rule content")
                 .frame(minHeight: 220)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
             HStack {
