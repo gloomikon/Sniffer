@@ -69,6 +69,7 @@ struct BodyPreviewTests {
         let parts = BodyFormatter.multipartParts(multipart(boundary: "xyz"), boundary: "xyz") ?? []
         let summary = BodyFormatter.multipartSummary(parts)
         #expect(summary.contains("name=\"photo\"; filename=\"leaf.png\""))
+        #expect(summary.contains("Content-Type: image/png"))
         #expect(summary.contains("[Image: "))
         #expect(summary.contains("[Binary, "))
     }
@@ -118,5 +119,18 @@ struct BodyPreviewTests {
         let string = text.range(of: #""say \"hi\"""#)
         #expect(tokens.contains { $0.0 == string && $0.1 == .string })
         #expect(tokens.contains { $0.0 == text.range(of: "\"b\"") && $0.1 == .key })
+    }
+
+    @Test func headerlessPartAndCutCyrillicText() throws {
+        let long = String(repeating: "привіт ", count: 12_000)   // > 64 KB, 2-byte characters
+        var data = Data("--b\r\n\r\n{\"a\":1}\r\n--b\r\nContent-Disposition: form-data; name=\"t\"\r\n\r\n".utf8)
+        data.append(Data(long.utf8))
+        data.append(Data("\r\n--b--\r\n".utf8))
+        let parts = try #require(BodyFormatter.multipartParts(data, boundary: "b"))
+        #expect(parts.count == 2)
+        guard case .json = parts[0].content else { Issue.record("headerless JSON part not JSON"); return }
+        guard case .text(let text) = parts[1].content else { Issue.record("long text part not text"); return }
+        #expect(parts[1].isCut)
+        #expect(text.hasPrefix("привіт"))
     }
 }
