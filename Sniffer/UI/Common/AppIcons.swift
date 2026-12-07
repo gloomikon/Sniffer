@@ -126,7 +126,8 @@ extension Client {
 
 /// Sidebar/table label for a `displayName` key ("iPhone 17 Pro → Sprava" → "Sprava (iPhone 17 Pro)").
 func clientListName(_ displayName: String?) -> String {
-    guard let displayName else { return "Unknown" }
+    // No owner found: almost always a macOS system service running as root, which Sniffer can't inspect.
+    guard let displayName else { return "System process" }
     let parts = displayName.components(separatedBy: " → ")
     guard parts.count == 2 else { return displayName }
     return "\(parts[1]) (\(parts[0]))"

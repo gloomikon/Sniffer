@@ -76,17 +76,31 @@ final class CertificateController {
             onAuthorityReady?(authority)
             await refresh()
         } catch {
-            status = .failed(error.localizedDescription)
+            status = .failed(Self.describe(error))
+            await refresh()   // simulators are still listed, so the UI doesn't claim none is running
         }
+    }
+
+    /// Keychain refusals surface from swift-certificates as "unsupported private key": say what to do instead.
+    private static func describe(_ error: Error) -> String {
+        let text = String(describing: error)
+        if text.contains("unsupportedPrivateKey") || text.contains("SecKey") || error is KeychainRootStore.Failure {
+            return "macOS didn't let Sniffer use its certificate key (the Keychain prompt was denied or closed). "
+                + "Click Try Again and choose Always Allow."
+        }
+        return error.localizedDescription
     }
 
     /// Re-reads simulators and trust state (cheap enough to call when a certificate window appears).
     func refresh() async {
-        guard let authority, let sha = try? authority.rootSHA256, let der = try? authority.rootDER else { return }
+        // Without the certificate there is nothing to check trust for, but simulators are still listed.
+        let sha = try? authority?.rootSHA256
+        let der = try? authority?.rootDER
         refreshGeneration += 1
         let generation = refreshGeneration
         let found = await Task.detached {
             let devices = (try? SimulatorTrust.devices()) ?? []
+            guard let sha, let der else { return (devices, Set<String>(), false) }
             let installed = Set(devices.filter { SimulatorTrust.isInstalled(rootSHA256: sha, on: $0) }.map(\.id))
             return (devices, installed, MacTrust.isTrusted(certificateDER: der))
         }.value
