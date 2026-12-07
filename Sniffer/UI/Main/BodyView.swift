@@ -137,6 +137,7 @@ private struct ImagePreview: View {
     let data: Data
     let description: String
     @State private var image: NSImage?
+    @State private var enlarged = false
 
     var body: some View {
         VStack(spacing: 8) {
@@ -146,6 +147,7 @@ private struct ImagePreview: View {
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
                     .frame(maxWidth: image.size.width, maxHeight: image.size.height)
+                    .enlargeable(data: data, description: description, isPresented: $enlarged)
                     .accessibilityLabel("Image body")
             }
             Text(description)
@@ -191,6 +193,7 @@ private struct MultipartView: View {
 private struct MultipartPartCard: View {
     let part: MultipartPart
     @State private var image: NSImage?
+    @State private var enlarged = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -234,6 +237,8 @@ private struct MultipartPartCard: View {
                             .aspectRatio(contentMode: .fit)
                             .frame(maxWidth: min(image.size.width, 360), maxHeight: min(image.size.height, 240), alignment: .leading)
                             .clipShape(.rect(cornerRadius: 4))
+                            .enlargeable(data: data, description: description, title: part.filename ?? part.name,
+                                         isPresented: $enlarged)
                             .accessibilityLabel("Image part \(part.filename ?? part.name ?? "")")
                     }
                     Text(description).font(.caption).foregroundStyle(.secondary)
@@ -261,6 +266,80 @@ private struct MultipartPartCard: View {
         case .json: "curlybraces"
         case .image: "photo"
         case .binary: "doc"
+        }
+    }
+}
+
+private extension View {
+    /// Click (or Return/Space with VoiceOver) opens the image in a larger viewer.
+    func enlargeable(data: Data, description: String, title: String? = nil, isPresented: Binding<Bool>) -> some View {
+        self
+            .contentShape(.rect)
+            .onTapGesture { isPresented.wrappedValue = true }
+            .pointerStyle(.link)
+            .help("Click to enlarge")
+            .accessibilityAddTraits(.isButton)
+            .accessibilityAction { isPresented.wrappedValue = true }
+            .sheet(isPresented: isPresented) {
+                ImageViewer(data: data, description: description, title: title)
+            }
+    }
+}
+
+/// A larger look at a captured image: fit to the window, or actual size with scrolling. Esc closes.
+private struct ImageViewer: View {
+    let data: Data
+    let description: String
+    let title: String?
+    @State private var image: NSImage?
+    @State private var actualSize = false
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Text(title ?? "Image").font(.headline).lineLimit(1)
+                Text(description).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                Spacer()
+                Picker("Zoom", selection: $actualSize) {
+                    Text("Fit").tag(false)
+                    Text("Actual Size").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+            .padding(10)
+            Divider()
+            Group {
+                if let image {
+                    if actualSize {
+                        ScrollView([.horizontal, .vertical]) {
+                            Image(nsImage: image)
+                                .frame(width: image.size.width, height: image.size.height)
+                        }
+                    } else {
+                        Image(nsImage: image)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: image.size.width, maxHeight: image.size.height)
+                            .padding(12)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                } else {
+                    ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
+            .background(.black.opacity(0.25))
+            .accessibilityLabel(title.map { "Image \($0)" } ?? "Image")
+        }
+        .frame(minWidth: 520, idealWidth: 900, minHeight: 400, idealHeight: 700)
+        .task(id: data) {
+            // Points = pixels, so "Actual Size" shows one image pixel per point.
+            image = await PreviewImage.load(data, maxPixelSize: 4096)
         }
     }
 }
