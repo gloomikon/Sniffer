@@ -99,7 +99,13 @@ struct HelperInstallerTests {
         #expect(script.contains("'/Library/PrivilegedHelperTools/com.gloomikon.sniffer.helper'"))
         #expect(script.contains("'/Library/LaunchDaemons/com.gloomikon.sniffer.helper.plist'"))
         #expect(script.contains("'/Library/Application Support/Sniffer/helper-allowed.plist'"))
-        #expect(!script.contains("helper-saved-proxies"))
+        // The saved settings are restored explicitly and never deleted by the script; files go only after that.
+        #expect(script.contains("/usr/bin/perl -e 'alarm 15; exec @ARGV' '/Library/PrivilegedHelperTools/com.gloomikon.sniffer.helper' --restore-and-exit"))
+        #expect(script.contains("then /bin/launchctl bootstrap system '/Library/LaunchDaemons/com.gloomikon.sniffer.helper.plist'"))
+        #expect(!script.contains("rm -f '/Library/Application Support/Sniffer/helper-saved-proxies.plist'"))
+        let restore = script.range(of: "--restore-and-exit")!.lowerBound
+        let remove = script.range(of: "/bin/rm -f")!.lowerBound
+        #expect(restore < remove)
     }
 
     @Test func generatedLaunchdPlistMatchesRepoFile() throws {

@@ -236,12 +236,22 @@ enum HelperInstaller {
         ].joined(separator: "\n")
     }
 
-    /// Unloads the daemon (SIGTERM makes it restore proxy settings) and removes its files. The saved-settings file
-    /// is kept on purpose: if the helper was not running, a later install restores from it at launch.
+    /// Fallback removal when the running helper can't be asked (it refuses this build, hangs, or isn't loaded):
+    /// unload it, restore saved proxy settings explicitly, and remove the files only if that worked.
     static func uninstallScript() -> String {
         let q = shellQuote
         return [
             "/bin/launchctl bootout system/\(HelperConstants.label) 2>/dev/null || true",
+            // bootout's SIGTERM restores in a healthy helper; a hung or unloaded one doesn't. Restore explicitly,
+            // and keep every file if that fails: the saved settings and the boot-time recovery are the way back.
+            // A helper from before `--restore-and-exit` ignores it and keeps running (it still restores at start):
+            // cap it with a timeout and judge by whether the saved file is gone, not by the exit code.
+            "if [ -f \(q(HelperConstants.savedProxiesPath)) ]; then "
+                + "/usr/bin/perl -e 'alarm 15; exec @ARGV' \(q(HelperConstants.installedBinaryPath)) --restore-and-exit "
+                + ">/dev/null 2>&1; fi",
+            "if [ -f \(q(HelperConstants.savedProxiesPath)) ]; then "
+                + "/bin/launchctl bootstrap system \(q(HelperConstants.launchDaemonPlistPath)) 2>/dev/null; "
+                + "echo 'Could not restore the previous proxy settings; the helper was kept.' >&2; exit 1; fi",
             "/bin/rm -f \(q(HelperConstants.launchDaemonPlistPath)) \(q(HelperConstants.installedBinaryPath)) \(q(HelperConstants.allowedCallersPath))",
         ].joined(separator: "\n")
     }

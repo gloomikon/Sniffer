@@ -6,9 +6,14 @@ XCB = xcodebuild -project $(PROJECT) -scheme Sniffer -destination 'platform=macO
 SWIFT_TEST = perl -e 'alarm 900; exec @ARGV' swift test
 PACKAGES = Packages/SnifferCore Packages/SnifferRules Packages/SnifferMCP
 
-.PHONY: open generate build test core-test package-test run install
+.PHONY: doctor open generate build test core-test package-test run install
+
+# Checks Xcode, XcodeGen and macOS before building. Changes nothing.
+doctor:
+	@scripts/doctor.sh
 
 generate:
+	@command -v xcodegen >/dev/null || { echo "xcodegen is missing: brew install xcodegen  (or run: make doctor)"; exit 1; }
 	xcodegen generate
 
 open: generate
