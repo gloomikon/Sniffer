@@ -19,7 +19,7 @@ Update later with `git pull && make install`.
 
 ## First run
 
-1. The **Welcome** window (Window → Welcome) sets everything up with one button:
+1. The **Welcome to Sniffer** window (opens on first launch; later Window → Welcome to Sniffer) sets everything up with one button:
    - installs the system proxy helper (one admin password prompt). It points the Mac's web proxy at Sniffer and puts your
      previous settings back when you turn it off, quit Sniffer, or Sniffer crashes;
    - installs Sniffer's root certificate on the booted simulators (Certificate → Install on iOS → Simulators later).
