@@ -7,19 +7,24 @@ struct CodeTextView: NSViewRepresentable {
     var isEditable = false
     var wrapsLines = true
     var accessibilityLabel: String = "Text"
+    /// Syntax coloring; nil keeps the text plain.
+    var language: SyntaxLanguage?
 
-    init(text: Binding<String>, isEditable: Bool = true, wrapsLines: Bool = true, accessibilityLabel: String = "Text") {
+    init(text: Binding<String>, isEditable: Bool = true, wrapsLines: Bool = true, language: SyntaxLanguage? = nil,
+         accessibilityLabel: String = "Text") {
         _text = text
         self.isEditable = isEditable
         self.wrapsLines = wrapsLines
+        self.language = language
         self.accessibilityLabel = accessibilityLabel
     }
 
     /// Read-only.
-    init(_ text: String, wrapsLines: Bool = true, accessibilityLabel: String = "Text") {
+    init(_ text: String, wrapsLines: Bool = true, language: SyntaxLanguage? = nil, accessibilityLabel: String = "Text") {
         _text = .constant(text)
         self.isEditable = false
         self.wrapsLines = wrapsLines
+        self.language = language
         self.accessibilityLabel = accessibilityLabel
     }
 
@@ -59,6 +64,8 @@ struct CodeTextView: NSViewRepresentable {
         applyWrapping(to: textView, in: scrollView)
         textView.string = text
         context.coordinator.shown = text
+        context.coordinator.language = language
+        context.coordinator.highlight(textView)
         textView.isEditable = isEditable
         textView.isSelectable = true
         return scrollView
@@ -68,16 +75,21 @@ struct CodeTextView: NSViewRepresentable {
         guard let textView = scrollView.documentView as? NSTextView else { return }
         context.coordinator.text = $text
         textView.isEditable = isEditable
+        let languageChanged = context.coordinator.language != language
+        context.coordinator.language = language
         if context.coordinator.shown != text {
             let selection = textView.selectedRanges
             textView.string = text
             context.coordinator.shown = text
+            context.coordinator.highlight(textView)
             if isEditable {
                 let length = (text as NSString).length
                 textView.selectedRanges = selection.filter { $0.rangeValue.upperBound <= length }
             } else {
                 textView.scroll(.zero)
             }
+        } else if languageChanged {
+            context.coordinator.highlight(textView)
         }
     }
 
@@ -95,15 +107,29 @@ struct CodeTextView: NSViewRepresentable {
         /// The text last put into (or typed into) the view. Comparing against it is O(1) when unchanged
         /// (same string storage); reading `textView.string` would copy and compare megabytes on every update.
         var shown = ""
+        var language: SyntaxLanguage?
 
         init(text: Binding<String>) {
             self.text = text
+        }
+
+        func highlight(_ textView: NSTextView) {
+            guard let storage = textView.textStorage else { return }
+            if let language {
+                SyntaxHighlighter.apply(language, to: storage)
+            } else if storage.length > 0 {
+                storage.addAttribute(.foregroundColor, value: NSColor.labelColor, range: NSRange(location: 0, length: storage.length))
+            }
         }
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
             shown = textView.string
             text.wrappedValue = shown
+            // Re-color while typing; editors hold scripts and hand-written bodies, small enough for a full pass.
+            if language != nil, textView.textStorage.map({ $0.length <= 200_000 }) ?? false {
+                highlight(textView)
+            }
         }
     }
 }

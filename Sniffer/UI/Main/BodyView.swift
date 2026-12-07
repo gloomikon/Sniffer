@@ -55,7 +55,7 @@ struct BodyView: View {
                 if showsTree {
                     JSONTreeView(data: data, key: key)
                 } else {
-                    CodeTextView(text, accessibilityLabel: "JSON body")
+                    CodeTextView(text, language: .json, accessibilityLabel: "JSON body")
                 }
             case .text(let text, _):
                 CodeTextView(text, accessibilityLabel: "Body")
@@ -63,6 +63,8 @@ struct BodyView: View {
                 ImagePreview(data: data, description: description)
             case .binary(let hex, _):
                 CodeTextView(hex, wrapsLines: false, accessibilityLabel: "Body in hex")
+            case .multipart(let parts, _):
+                MultipartView(parts: parts)
             }
             ForEach(presentation.notes, id: \.self) { note in
                 Text(note)
@@ -152,5 +154,93 @@ private struct ImagePreview: View {
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .task(id: data.count) { image = NSImage(data: data) }
+    }
+}
+
+/// multipart/form-data: one card per part, each previewed by its type.
+private struct MultipartView: View {
+    let parts: [MultipartPart]
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 10) {
+                Text(parts.count == 1 ? "Multipart · 1 part" : "Multipart · \(parts.count) parts")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                ForEach(parts) { part in
+                    MultipartPartCard(part: part)
+                }
+            }
+            .padding(10)
+        }
+    }
+}
+
+private struct MultipartPartCard: View {
+    let part: MultipartPart
+    @State private var image: NSImage?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                Text(part.name ?? "Part \(part.id + 1)")
+                    .font(.callout.monospaced().weight(.semibold))
+                if let filename = part.filename {
+                    Text(filename)
+                        .font(.callout.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 8)
+                Text([part.contentType, BodyFormatter.format(part.size)].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .textSelection(.enabled)
+            switch part.content {
+            case .text(let text):
+                Text(text.isEmpty ? "(empty)" : text)
+                    .font(.callout.monospaced())
+                    .foregroundStyle(text.isEmpty ? .secondary : .primary)
+                    .textSelection(.enabled)
+                    .lineLimit(40)
+            case .json(let text):
+                CodeTextView(text, language: .json, accessibilityLabel: "JSON part")
+                    .frame(minHeight: 60, idealHeight: min(CGFloat(text.split(separator: "\n").count) * 17 + 16, 320), maxHeight: 320)
+            case .image(let data, let description):
+                VStack(alignment: .leading, spacing: 4) {
+                    if let image {
+                        Image(nsImage: image)
+                            .resizable()
+                            .interpolation(.high)
+                            .aspectRatio(contentMode: .fit)
+                            .frame(maxWidth: min(image.size.width, 360), maxHeight: min(image.size.height, 240), alignment: .leading)
+                            .clipShape(.rect(cornerRadius: 4))
+                            .accessibilityLabel("Image part \(part.filename ?? part.name ?? "")")
+                    }
+                    Text(description).font(.caption).foregroundStyle(.secondary)
+                }
+                .task(id: data.count) { image = NSImage(data: data) }
+            case .binary:
+                Text("Binary data, \(BodyFormatter.format(part.size))")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.5), in: .rect(cornerRadius: 8))
+    }
+
+    private var icon: String {
+        switch part.content {
+        case .text: "textformat"
+        case .json: "curlybraces"
+        case .image: "photo"
+        case .binary: "doc"
+        }
     }
 }

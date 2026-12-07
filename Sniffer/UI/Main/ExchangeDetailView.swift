@@ -351,6 +351,7 @@ private struct RawView: View {
                     case .json(let text, _, _), .text(let text, _): bodyText = text
                     case .image(_, let description, _): bodyText = "[Image: \(description)]"
                     case .binary(_, _): bodyText = "[Binary body, \(BodyFormatter.format(body.totalSize))]"
+                    case .multipart(let parts, _): bodyText = BodyFormatter.multipartSummary(parts)
                     }
                     return bodyText.isEmpty ? head : head + "\n\n" + bodyText
                 }.value

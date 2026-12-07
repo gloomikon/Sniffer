@@ -438,7 +438,7 @@ private struct MapLocalSection: View {
             Text("Headers")
         }
         Section {
-            CodeTextView(text: $content, accessibilityLabel: "Response body")
+            CodeTextView(text: $content, language: SyntaxLanguage.guessJSON(content), accessibilityLabel: "Response body")
                 .frame(minHeight: 220, idealHeight: 300)
             HStack {
                 Text(contentURL?.lastPathComponent ?? "Saved next to the rule on first save")
@@ -496,7 +496,7 @@ private struct ScriptSection: View {
 
     var body: some View {
         Section {
-            CodeTextView(text: $source, wrapsLines: false, accessibilityLabel: "Script source")
+            CodeTextView(text: $source, wrapsLines: false, language: .javascript, accessibilityLabel: "Script source")
                 .frame(minHeight: 280, idealHeight: 360)
             HStack {
                 Button("Insert Template") {
