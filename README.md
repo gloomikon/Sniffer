@@ -10,24 +10,28 @@ Everything stays on your Mac: no accounts, no analytics, no network calls of its
 Needs macOS 26+, Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`). No Apple account: builds are ad-hoc signed.
 
 ```bash
-git clone <this repo> && cd Sniffer
+git clone https://github.com/gloomikon/Sniffer.git && cd Sniffer
 make install        # Release build → /Applications/Sniffer.app
 open /Applications/Sniffer.app
 ```
 
+Update later with `git pull && make install`.
+
 ## First run
 
-1. **Setup → System proxy:** click Install helper (one admin password prompt). The helper switches the Mac's web proxy to Sniffer
-   and puts your previous settings back when you turn it off, quit Sniffer, or Sniffer crashes.
-2. **Setup → Certificate:** Sniffer made its own root certificate on first launch (private key in your Keychain, it never leaves the Mac).
-   Click Install next to each booted simulator. Optional: Trust on this Mac for Safari / Mac apps.
-3. **Setup → Decode:** add the domains whose HTTPS you want to read (`api.example.com`, `*.example.com`), or turn on Decode all.
-4. Turn on **Override macOS Proxy** in the toolbar and use your app in the simulator.
+1. The **Welcome** window (Window → Welcome) sets everything up with one button:
+   - installs the system proxy helper (one admin password prompt). It points the Mac's web proxy at Sniffer and puts your
+     previous settings back when you turn it off, quit Sniffer, or Sniffer crashes;
+   - installs Sniffer's root certificate on the booted simulators (Certificate → Install on iOS → Simulators later).
+2. macOS asks for your login password because Sniffer uses the «Sniffer Root CA key» in your Keychain («export» only reads
+   its public half; the private key is non-extractable). Click **Always Allow**. If you click Deny, quit and reopen Sniffer to be asked again.
+3. Turn on **Override macOS Proxy** (⌥⌘O) and use your app in the simulator.
+4. HTTPS starts encrypted. Select a request and click **Enable only this domain** (⌥↩) or **Enable all domains from "App"**.
+   Tools → SSL Proxying List shows what is decoded.
 
-After each rebuild (`make install` again) the helper asks to be reinstalled once: it only talks to the exact build it was installed for.
-macOS may also ask once for your login password because the new build wants to use («export») the «Sniffer Root CA key» in your Keychain:
-that reads only its public half — the private key is created non-extractable and can't leave the Keychain. Click Always Allow.
+After each rebuild (`make install` again) repeat steps 1–2 once: the helper and the Keychain key only trust the exact build they were set up for.
 
+Traffic with no app shown («System process») comes from macOS services running as root, which Sniffer can't inspect.
 Apps that pin certificates, and HTTP/3 (QUIC) traffic, can't be decoded.
 
 ## Rules
@@ -38,11 +42,15 @@ Script API: [`Packages/SnifferRules/SCRIPTING.md`](Packages/SnifferRules/SCRIPTI
 
 ## Coding agents (MCP)
 
-Settings → MCP → Enable, then:
+Settings → Agent → turn on agent access. Then connect any MCP client to the stdio server
+`/Applications/Sniffer.app/Contents/MacOS/sniffer-mcp`, e.g.:
 
 ```bash
-claude mcp add sniffer -- "/Applications/Sniffer.app/Contents/MacOS/sniffer-mcp"
+claude mcp add sniffer -- "/Applications/Sniffer.app/Contents/MacOS/sniffer-mcp"   # Claude Code
+codex mcp add sniffer -- "/Applications/Sniffer.app/Contents/MacOS/sniffer-mcp"    # Codex
 ```
+
+Settings → Agent shows the command or JSON config for other clients (Gemini CLI, Cursor, …).
 
 Whatever the agent reads goes to its model provider. By default tokens, cookies and secret-looking fields are masked,
 rules the agent creates start disabled, and it can't change rules you made.
