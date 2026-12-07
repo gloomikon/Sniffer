@@ -587,8 +587,9 @@ public final class RuleStore: Sendable {
     }
 
     static func isSafeRelativePath(_ path: String) -> Bool {
-        guard !path.isEmpty, !path.hasPrefix("/"), !path.hasPrefix("~") else { return false }
-        return !path.split(separator: "/").contains("..")
+        let bytes = Array(path.utf8)   // bytes, not Characters (see ZipArchive.checkPath)
+        guard let first = bytes.first, first != UInt8(ascii: "/"), first != UInt8(ascii: "~") else { return false }
+        return !bytes.split(separator: UInt8(ascii: "/")).contains { $0.elementsEqual([UInt8(ascii: "."), UInt8(ascii: ".")]) }
     }
 
     /// Resolves a folder-relative path; `nil` if it escapes the folder (symlinks included).

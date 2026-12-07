@@ -194,11 +194,14 @@ public final class RuleEngine: Sendable {
     static func redirectsElsewhere(_ response: RuleResponse, from request: RuleRequest) -> Bool {
         let own = authority(request.url)
         for header in redirectHeaders(response) {
-            var value = header.value.trimmingCharacters(in: .whitespaces)
-            if header.name.lowercased() == "refresh", let range = value.range(of: "url=", options: .caseInsensitive) {
-                value = String(value[range.upperBound...]).trimmingCharacters(in: CharacterSet(charactersIn: " '\""))
-            } else if header.name.lowercased() == "refresh" {
-                continue
+            // Control characters other than tab: browsers strip or mangle them, so don't try to reason about it.
+            if header.value.unicodeScalars.contains(where: { ($0.value < 0x20 && $0 != "\t") || $0.value == 0x7F }) { return true }
+            // Browsers (WHATWG URL parsing) drop tabs and newlines anywhere and trim C0 and spaces at the ends.
+            var value = String(String.UnicodeScalarView(header.value.unicodeScalars.filter { $0 != "\t" }))
+                .trimmingCharacters(in: .whitespaces)
+            if header.name.lowercased() == "refresh" {
+                guard let target = refreshURL(value) else { continue }   // a plain reload of the same page
+                value = target
             }
             // Relative references stay on the same server; anything with a scheme or `//` must match.
             if value.hasPrefix("/"), !value.hasPrefix("//"), !value.hasPrefix("/\\") { continue }
@@ -207,6 +210,25 @@ public final class RuleEngine: Sendable {
             if authority(absolute) != own { return true }
         }
         return false
+    }
+
+    /// The URL part of a `Refresh` value, parsed like browsers do: `<delay>[;|,] [url=]<url>`, `url=` optional.
+    static func refreshURL(_ value: String) -> String? {
+        var rest = Substring(value).drop { $0 == " " }
+        rest = rest.drop { $0.isNumber || $0 == "." }
+        rest = rest.drop { $0 == " " }
+        if rest.first == ";" || rest.first == "," { rest = rest.dropFirst() }
+        rest = rest.drop { $0 == " " }
+        if rest.lowercased().hasPrefix("url") {
+            let afterURL = rest.dropFirst(3).drop { $0 == " " }
+            if afterURL.first == "=" { rest = afterURL.dropFirst().drop { $0 == " " } }
+        }
+        var target = String(rest).trimmingCharacters(in: .whitespaces)
+        if let quote = target.first, quote == "'" || quote == "\"" {
+            target.removeFirst()
+            if let end = target.firstIndex(of: quote) { target = String(target[..<end]) }
+        }
+        return target.isEmpty ? nil : target
     }
 
     static func withoutRedirect(_ response: RuleResponse) -> RuleResponse {

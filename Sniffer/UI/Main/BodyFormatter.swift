@@ -34,7 +34,8 @@ nonisolated enum BodyPresentation: Sendable {
 nonisolated struct MultipartPart: Identifiable, Sendable {
     enum Content: Sendable {
         case text(String)
-        case json(String)
+        /// Pretty text and its colored form, built off the main actor.
+        case json(String, AttributedString)
         case image(Data, description: String)
         case binary
     }
@@ -253,7 +254,7 @@ nonisolated enum BodyFormatter {
             guard pair.count == 2, pair[0].lowercased() == "boundary" else { continue }
             var value = pair[1]
             if value.hasPrefix("\""), value.hasSuffix("\""), value.count >= 2 { value = String(value.dropFirst().dropLast()) }
-            return value.isEmpty || value.count > 200 ? nil : value
+            return value.isEmpty || value.utf8.count > 70 ? nil : value   // RFC 2046: at most 70 bytes
         }
         return nil
     }
@@ -273,6 +274,7 @@ nonisolated enum BodyFormatter {
             // A delimiter starts the body or follows CRLF / LF.
             if found == 0 || bytes[found - 1] == 0x0A {
                 starts.append(found)
+                if starts.count > multipartPartLimit + 1 { break }
             }
             search = found + pattern.count
         }
@@ -324,7 +326,7 @@ nonisolated enum BodyFormatter {
         parts.map { part in
             let payload: String
             switch part.content {
-            case .text(let text), .json(let text): payload = text
+            case .text(let text), .json(let text, _): payload = text
             case .image(_, let description): payload = "[Image: \(description)]"
             case .binary: payload = "[Binary, \(format(part.size))]"
             }
@@ -358,7 +360,7 @@ nonisolated enum BodyFormatter {
                   (try? JSONSerialization.jsonObject(with: payload, options: [.fragmentsAllowed])) != nil {
             let pretty = prettyJSON(payload, limit: limit)
             isCut = pretty.utf8.count >= limit
-            content = .json(pretty)
+            content = .json(pretty, SyntaxHighlighter.attributed(pretty, language: .json))
         } else if !payload.prefix(limit).contains(0), type.hasPrefix("text/") || isUTF8Start(payload.prefix(4096)) {
             // Decoding (not String(data:encoding:)) so a cut in the middle of a character doesn't turn the part into "binary".
             isCut = payload.count > limit
@@ -407,6 +409,26 @@ nonisolated enum BodyFormatter {
     }
 
     // MARK: Images
+
+    /// Images past this many pixels get no preview: decoding them can take gigabytes.
+    static let previewPixelLimit = 60_000_000
+
+    /// A downscaled copy for previews, decoded off the main actor. Nil for huge or unreadable images.
+    static func thumbnail(_ data: Data, maxPixelSize: Int) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetCount(source) > 0,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return nil }
+        let width = properties[kCGImagePropertyPixelWidth] as? Int ?? 0
+        let height = properties[kCGImagePropertyPixelHeight] as? Int ?? 0
+        guard width > 0, height > 0, width * height <= previewPixelLimit else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: min(maxPixelSize, max(width, height)),
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
 
     private static func looksLikeImage(_ data: Data) -> Bool {
         let signatures: [[UInt8]] = [[0x89, 0x50, 0x4E, 0x47], [0xFF, 0xD8, 0xFF], [0x47, 0x49, 0x46], [0x52, 0x49, 0x46, 0x46]]

@@ -193,14 +193,19 @@ enum ZipArchive {
     /// Relative, `/`-separated, no `..`, `.` or empty components, no NUL, no backslash, no drive letter.
     static func checkPath(_ name: String) throws {
         guard !name.isEmpty, name.utf8.count <= 512 else { throw ZipError.unsafePath(name) }
-        if name.hasPrefix("/") || name.hasPrefix("~") || name.contains("\\") || name.contains("\0") {
+        // Bytes, not Characters: "/\u{301}" is one Character that `hasPrefix("/")` would miss.
+        let bytes = Array(name.utf8)
+        if bytes.first == UInt8(ascii: "/") || bytes.first == UInt8(ascii: "~")
+            || bytes.contains(UInt8(ascii: "\\")) || bytes.contains(0) {
             throw ZipError.unsafePath(name)
         }
-        if name.count >= 2, name.dropFirst().first == ":" { throw ZipError.unsafePath(name) }
-        let trimmed = name.hasSuffix("/") ? String(name.dropLast()) : name
-        for component in trimmed.split(separator: "/", omittingEmptySubsequences: false) {
-            if component.isEmpty || component == "." || component == ".." { throw ZipError.unsafePath(name) }
-            if component.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) { throw ZipError.unsafePath(name) }
+        if bytes.count >= 2, bytes[1] == UInt8(ascii: ":") { throw ZipError.unsafePath(name) }
+        let trimmed = bytes.last == UInt8(ascii: "/") ? bytes.dropLast() : bytes[...]
+        for component in trimmed.split(separator: UInt8(ascii: "/"), omittingEmptySubsequences: false) {
+            if component.isEmpty || component.elementsEqual([UInt8(ascii: ".")]) || component.elementsEqual([UInt8(ascii: "."), UInt8(ascii: ".")]) {
+                throw ZipError.unsafePath(name)
+            }
+            if component.contains(where: { $0 < 0x20 || $0 == 0x7F }) { throw ZipError.unsafePath(name) }
         }
     }
 

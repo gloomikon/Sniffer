@@ -1,7 +1,7 @@
 import AppKit
 
 /// Languages `CodeTextView` can color.
-enum SyntaxLanguage {
+nonisolated enum SyntaxLanguage: Sendable {
     case json
     case javascript
 
@@ -14,7 +14,7 @@ enum SyntaxLanguage {
 
 /// One-pass, allocation-light tokenizer that colors JSON and JavaScript text in an NSTextStorage.
 /// Not a parser: it only needs to look right, and must stay fast on multi-megabyte bodies.
-enum SyntaxHighlighter {
+nonisolated enum SyntaxHighlighter {
     /// Bigger texts stay plain: coloring a huge body costs more than it helps.
     static let maxLength = 1_000_000
 

@@ -154,7 +154,18 @@ private struct ImagePreview: View {
         }
         .padding()
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: data.count) { image = NSImage(data: data) }
+        .task(id: data) { image = await PreviewImage.load(data, maxPixelSize: 2048) }
+    }
+}
+
+/// Downscaled previews: never decode a full captured image on the main actor.
+enum PreviewImage {
+    static func load(_ data: Data, maxPixelSize: Int) async -> NSImage? {
+        let cgImage = await Task.detached(priority: .userInitiated) {
+            BodyFormatter.thumbnail(data, maxPixelSize: maxPixelSize)
+        }.value
+        guard let cgImage else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 }
 
@@ -208,9 +219,9 @@ private struct MultipartPartCard: View {
                     .foregroundStyle(text.isEmpty ? .secondary : .primary)
                     .textSelection(.enabled)
                     .lineLimit(40)
-            case .json(let text):
+            case .json(_, let colored):
                 // Plain SwiftUI text, not a nested scroll view: the page scrolls as one.
-                Text(SyntaxHighlighter.attributed(text, language: .json))
+                Text(colored)
                     .font(.callout.monospaced())
                     .textSelection(.enabled)
                     .lineLimit(60)
@@ -227,7 +238,7 @@ private struct MultipartPartCard: View {
                     }
                     Text(description).font(.caption).foregroundStyle(.secondary)
                 }
-                .task(id: data.count) { image = NSImage(data: data) }
+                .task(id: data) { image = await PreviewImage.load(data, maxPixelSize: 720) }
             case .binary:
                 Text("Binary data, \(BodyFormatter.format(part.size))")
                     .font(.callout)
