@@ -18,8 +18,15 @@ nonisolated final class SavedStateFileStore: SavedStateStore {
     }
 
     func load() throws -> SavedProxyState? {
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        let data = try Data(contentsOf: url)
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            // Gone, including deleted by another helper process between checks: nothing saved, not corrupt.
+            return nil
+        } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+            return nil
+        }
         return try PropertyListDecoder().decode(SavedProxyState.self, from: data)
     }
 

@@ -11,6 +11,12 @@ let core = HelperCore(controller: ProxyController(
     host: HelperConstants.proxyHost
 ))
 
+// Used by the app's admin-password removal script when the running helper can't be reached:
+// put the saved proxy settings back synchronously, then exit 0 (restored or nothing saved) or 1 (failed).
+if CommandLine.arguments.dropFirst().first == "--restore-and-exit" {
+    exit(core.recoverAtLaunch() ? 0 : 1)
+}
+
 // Crash or reboot while enabled: restore before accepting anyone (RunAtLoad runs this at boot too).
 core.recoverAtLaunch()
 

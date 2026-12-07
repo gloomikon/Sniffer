@@ -109,12 +109,25 @@ final class SystemProxyController {
 
     func uninstall() async {
         state = .working
+        var failure: String?
         do {
             try await client.uninstall()
+        } catch HelperClientError.helper(let message) {
+            // The helper answered: it refused (restore failed, files kept) or reported a removal error.
+            // The admin-password fallback would not do better, so say what happened instead.
+            failure = message
         } catch {
-            try? HelperInstaller.uninstall()
+            // Unreachable, refused this build, or timed out: remove with the admin password.
+            do {
+                try HelperInstaller.uninstall()
+            } catch HelperInstallerError.cancelled {
+                // The person closed the password prompt: nothing changed.
+            } catch {
+                failure = "The helper was not removed: \(error.localizedDescription)"
+            }
         }
         client.invalidate()
         await refresh()
+        if let failure { state = .failed(failure) }
     }
 }

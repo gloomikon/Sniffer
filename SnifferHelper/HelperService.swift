@@ -14,12 +14,16 @@ final class HelperCore: @unchecked Sendable {
     }
 
     /// Crash / reboot recovery: a saved file at start means the previous run never restored.
-    func recoverAtLaunch() {
+    /// Returns false when saved settings exist but could not be put back.
+    @discardableResult
+    func recoverAtLaunch() -> Bool {
         queue.sync {
             do {
                 if try controller.restore() { log.notice("Restored proxy settings left over from a previous run") }
+                return true
             } catch {
                 log.error("Recovery restore failed: \(error.localizedDescription, privacy: .public)")
+                return false
             }
         }
     }
@@ -64,12 +68,15 @@ final class HelperCore: @unchecked Sendable {
         }
     }
 
-    /// Restores settings, then deletes the helper's files even if the restore failed (a helper that stays
-    /// installed but broken helps nobody). The caller unloads the job afterwards.
-    /// Returns (files removed, message for the app).
+    /// Restores settings, then deletes the helper's files. If the restore fails, nothing is deleted: the saved
+    /// settings file and the boot-time recovery are the only way back, so the helper stays to try again.
+    /// The caller unloads the job afterwards. Returns (files removed, message for the app).
     func uninstall() -> (removed: Bool, message: String?) {
         queue.sync {
-            let restoreError = restoreLocked(reason: "uninstall")
+            if let restoreError = restoreLocked(reason: "uninstall") {
+                return (false, "The helper was not removed: the previous proxy settings could not be restored "
+                    + "(\(restoreError)). It stays installed so it can restore them later.")
+            }
             let paths = [
                 HelperConstants.allowedCallersPath,
                 HelperConstants.savedProxiesPath,
@@ -86,9 +93,6 @@ final class HelperCore: @unchecked Sendable {
                 try? FileManager.default.removeItem(atPath: HelperConstants.supportDirectoryPath)
             }
             if let removeError { return (false, "Cannot remove the helper: \(removeError)") }
-            if let restoreError {
-                return (true, "The helper was removed, but the previous proxy settings could not be restored: \(restoreError). Check System Settings → Network → Proxies.")
-            }
             return (true, nil)
         }
     }

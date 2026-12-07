@@ -7,6 +7,9 @@ Everything stays on your Mac: no accounts, no analytics, no network calls of its
 
 ## Install
 
+**Setting up a new Mac with a coding agent?** Point it at [INSTALL.md](INSTALL.md): step-by-step commands, checks,
+what to hand to the person (passwords), and troubleshooting. `make doctor` checks the machine first.
+
 Needs macOS 26+, Xcode, [XcodeGen](https://github.com/yonaskolb/XcodeGen) (`brew install xcodegen`). No Apple account: builds are ad-hoc signed.
 
 ```bash
@@ -22,10 +25,10 @@ Update later with `git pull && make install`.
 1. The **Welcome to Sniffer** window (opens on first launch; later Window → Welcome to Sniffer) sets everything up with one button:
    - installs the system proxy helper (one admin password prompt). It points the Mac's web proxy at Sniffer and puts your
      previous settings back when you turn it off, quit Sniffer, or Sniffer crashes;
-   - installs Sniffer's root certificate on the booted simulators (Certificate → Install on iOS → Simulators later).
+   - installs Sniffer's root certificate on the booted simulators (later: Certificate → Install Certificate on iOS → Simulators…).
 2. macOS asks for your login password because Sniffer uses the «Sniffer Root CA key» in your Keychain («export» only reads
    its public half; the private key is non-extractable). Click **Always Allow**. If you click Deny, quit and reopen Sniffer to be asked again.
-3. Turn on **Override macOS Proxy** (⌥⌘O) and use your app in the simulator.
+3. Check that Tools → **Override macOS Proxy** is on (⌥⌘O toggles it) and use your app in the simulator.
 4. HTTPS starts encrypted. Select a request and click **Enable only this domain** (⌥↩) or **Enable all domains from "App"**.
    Tools → SSL Proxying List shows what is decoded.
 

@@ -19,9 +19,14 @@ Scope: `docs/features.md`. Implementation plan and milestones: `docs/plan.md`.
 - XcodeGen: `project.yml` is the source of truth; `Sniffer.xcodeproj` is generated and not in git.
 - Bundle ID `com.gloomikon.sniffer` (Debug: `com.gloomikon.sniffer.debug`).
 
+## Install on a new Mac
+
+Follow `INSTALL.md` (agent-oriented: `make doctor` → `make install` → hand the password steps to the person).
+
 ## Build
 
 ```bash
+make doctor          # read-only check: macOS, Xcode, SDK, xcodegen, port 9190
 make generate        # xcodegen generate (project.yml is the source of truth)
 make open            # generate + open in Xcode
 make build           # Debug build into build.noindex

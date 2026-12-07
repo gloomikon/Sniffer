@@ -23,6 +23,7 @@ private struct GeneralSettings: View {
     let model: AppModel
     @State private var portText = ""
     @State private var applying = false
+    @State private var confirmingHelperRemoval = false
 
     private var parsedPort: Int? {
         Int(portText.trimmingCharacters(in: .whitespaces)).flatMap { (1024...65535).contains($0) ? $0 : nil }
@@ -37,6 +38,28 @@ private struct GeneralSettings: View {
                     Text(systemProxyNote)
                 }
                 .disabled(model.systemProxy.state == .needsInstall && !settings.autoOverrideSystemProxy)
+                LabeledContent("Proxy helper") {
+                    HStack {
+                        Text(helperStatus).foregroundStyle(.secondary)
+                        Button("Remove Helper…") { confirmingHelperRemoval = true }
+                            .disabled(!helperOnDisk
+                                      || model.systemProxy.state == .working
+                                      || model.systemProxy.state == .checking)
+                    }
+                }
+                .confirmationDialog("Remove the proxy helper?", isPresented: $confirmingHelperRemoval) {
+                    Button("Remove Helper", role: .destructive) { Task { await model.systemProxy.uninstall() } }
+                } message: {
+                    Text("Your previous proxy settings come back first. If the helper was installed for an older build, "
+                        + "macOS asks for the administrator password. "
+                        + "To use Sniffer's system proxy again, install the helper from the Welcome window.")
+                }
+                if case .failed(let message) = model.systemProxy.state {
+                    Label(message, systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
             }
             Section {
                 LabeledContent("Proxy port") {
@@ -83,6 +106,22 @@ private struct GeneralSettings: View {
         }
         .formStyle(.grouped)
         .onAppear { portText = String(model.settings.port) }
+    }
+
+    /// A helper from an older build still sits on disk even when it refuses this build (state `.needsInstall`).
+    private var helperOnDisk: Bool {
+        FileManager.default.fileExists(atPath: HelperConstants.installedBinaryPath)
+    }
+
+    private var helperStatus: String {
+        switch model.systemProxy.state {
+        case .checking: "Checking…"
+        case .needsInstall: helperOnDisk ? "Installed for another build" : "Not installed"
+        case .off: "Installed · proxy off"
+        case .on: "Installed · proxy on"
+        case .working: "Working…"
+        case .failed: "Error"
+        }
     }
 
     private var systemProxyNote: String {
