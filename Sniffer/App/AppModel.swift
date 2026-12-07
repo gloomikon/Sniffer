@@ -30,9 +30,17 @@ final class AppModel {
         }
     }
 
+    /// True while the app only hosts unit tests: then it must not listen, touch the Keychain (each test build
+    /// has a new signature, so macOS would ask for the login password) or change the system proxy.
+    static let isTestHost: Bool = {
+        let environment = ProcessInfo.processInfo.environment
+        return environment["XCTestConfigurationFilePath"] != nil || environment["XCTestBundlePath"] != nil
+            || environment["XCTestSessionIdentifier"] != nil || NSClassFromString("XCTestCase") != nil
+    }()
+
     /// Runs once at launch.
     func start() async {
-        guard !started else { return }
+        guard !started, !Self.isTestHost else { return }
         started = true
         await capture.start(port: settings.port)
         applyMCP()
