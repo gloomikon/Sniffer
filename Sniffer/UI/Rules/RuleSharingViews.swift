@@ -251,15 +251,8 @@ private struct ReviewedRule: View {
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            let urls = RuleText.urls(in: content + "\n" + RuleText.headerText(rule))
-            if !urls.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("URLs in the \(rule.kind == .script ? "script" : "headers and body"), requests may be sent there:")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
-                    ForEach(urls, id: \.self) { Text($0).font(.callout.monospaced()).textSelection(.enabled) }
-                }
-            }
+            RuleURLList(urls: RuleText.urls(in: content + "\n" + RuleText.headerText(rule)),
+                        place: rule.kind == .script ? "script" : "headers and body")
             if rule.kind == .script || rule.kind == .mapLocal {
                 // Code is shown whole: scripts, and bodies a browser would run (HTML, JavaScript, SVG).
                 // Other long bodies are cut for display only.
@@ -275,6 +268,37 @@ private struct ReviewedRule: View {
                     .frame(minHeight: showsWhole ? 180 : 90, maxHeight: showsWhole ? 320 : 160)
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
             }
+        }
+    }
+}
+
+/// The URLs a rule mentions, shown in full before it's turned on: long ones wrap, a long list scrolls.
+struct RuleURLList: View {
+    let urls: [String]
+    let place: String
+    @State private var height: CGFloat = 20
+
+    var body: some View {
+        if !urls.isEmpty {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("\(urls.count) \(urls.count == 1 ? "URL" : "URLs") in the \(place), requests may be sent there:")
+                    .foregroundStyle(.orange)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(urls, id: \.self) { url in
+                            Text(url)
+                                .font(.callout.monospaced())
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height = $0 }
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(height: min(height, 140))
+            }
+            .font(.callout)
         }
     }
 }

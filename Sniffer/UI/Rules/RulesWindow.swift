@@ -20,6 +20,7 @@ struct RulesWindow: View {
     /// Imported rules being reviewed before they may run.
     @State private var reviewing: ReviewRequest?
     @State private var exporting: RuleFolder?
+    @State private var checkboxes = CheckboxColumn()
 
     private var rules: RulesController { model.rules }
     private var nav: RulesNavigation { RulesNavigation.shared }
@@ -287,6 +288,7 @@ struct RulesWindow: View {
             }
             .listStyle(.sidebar)
             .overlay { sidebarOverlay }
+            .onKeyPress(.space, phases: .down) { _ in toggleSelectedRule() }
             .onDeleteCommand {
                 if let id = router.selectedRuleID, let rule = rules.rule(id: id) { deletingRule = rule }
             }
@@ -315,7 +317,7 @@ struct RulesWindow: View {
     private func folderSection(_ folder: RuleFolder, visible: [Rule]) -> some View {
         Section {
             ForEach(visible) { rule in
-                RuleRow(rule: rule, folderEnabled: folder.enabled, edited: router.editedRuleID == rule.id) { setEnabled(rule, $0) }
+                RuleRow(rule: rule, folderEnabled: folder.enabled, edited: router.editedRuleID == rule.id, checkboxes: checkboxes) { setEnabled(rule, $0) }
                     .tag(Optional(rule.id))
                     .itemProvider { NSItemProvider(object: RuleDrag.payload(rule.id) as NSString) }
                     .contextMenu { ruleMenu(rule, in: folder) }
@@ -336,7 +338,7 @@ struct RulesWindow: View {
                 Text("No rules: right-click the folder to add one, or drag rules here").font(.caption).foregroundStyle(.tertiary)
             }
         } header: {
-            FolderHeader(folder: folder, review: { reviewFolder(folder) }) { rules.setFolderEnabled(folder, $0) }
+            FolderHeader(folder: folder, checkboxes: checkboxes, review: { reviewFolder(folder) }) { rules.setFolderEnabled(folder, $0) }
                 .dropDestination(for: String.self) { items, _ in
                     let ids = items.compactMap(RuleDrag.ruleID)
                     for id in ids { rules.moveRule(id: id, toFolder: folder.id, at: nil) }
@@ -409,6 +411,14 @@ struct RulesWindow: View {
         }
     }
 
+    /// Space in the list. A rule hidden by the filter is left alone.
+    private func toggleSelectedRule() -> KeyPress.Result {
+        guard let id = router.selectedRuleID, let folder = rules.folder(ofRule: id),
+              let rule = visibleRules(folder).first(where: { $0.id == id }) else { return .ignored }
+        setEnabled(rule, !(rule.enabled && !rule.needsReview))
+        return .handled
+    }
+
     private func reviewFolder(_ folder: RuleFolder) {
         let pending = folder.rulesNeedingReview
         guard !pending.isEmpty else { return }
@@ -456,8 +466,34 @@ enum RuleDrag {
 
 // MARK: - Rows
 
+/// Lines the folder checkboxes up with the rule checkboxes. A sidebar list indents headers and rows
+/// differently, and by how much depends on the macOS version, so both are measured.
+@Observable
+private final class CheckboxColumn {
+    private var headerX: CGFloat?
+    private var rowX: CGFloat?
+
+    /// How far to push a folder header right.
+    var headerInset: CGFloat {
+        guard let headerX, let rowX else { return 0 }
+        return min(max(rowX - headerX, 0), 24)
+    }
+
+    func measuredHeader(_ x: CGFloat) { if headerX != x { headerX = x } }
+    func measuredRow(_ x: CGFloat) { if rowX != x { rowX = x } }
+}
+
+private extension VerticalAlignment {
+    /// The middle of a rule's name line, where its checkbox goes.
+    enum RuleName: AlignmentID {
+        nonisolated static func defaultValue(in context: ViewDimensions) -> CGFloat { context[VerticalAlignment.center] }
+    }
+    static let ruleName = VerticalAlignment(RuleName.self)
+}
+
 private struct FolderHeader: View {
     let folder: RuleFolder
+    let checkboxes: CheckboxColumn
     let review: () -> Void
     let setEnabled: (Bool) -> Void
 
@@ -467,6 +503,7 @@ private struct FolderHeader: View {
                 Text(folder.name).lineLimit(1)
             }
             .toggleStyle(.checkbox)
+            .foregroundStyle(folder.enabled ? .secondary : .tertiary)
             .help(folder.enabled ? "Folder on: its checked rules run" : "Folder off: none of its rules run")
             .accessibilityLabel("Folder \(folder.name)")
             Spacer(minLength: 4)
@@ -479,11 +516,10 @@ private struct FolderHeader: View {
                     .help("\(pending) imported \(pending == 1 ? "rule waits" : "rules wait") for review before they can run")
                     .accessibilityLabel("Review \(pending) imported \(pending == 1 ? "rule" : "rules")")
             }
-            Text("\(folder.rules.count)")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(.tertiary)
-                .accessibilityLabel("\(folder.rules.count) \(folder.rules.count == 1 ? "rule" : "rules")")
         }
+        .padding(.leading, checkboxes.headerInset)
+        .padding(.trailing, 8)
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minX } action: { checkboxes.measuredHeader($0) }
     }
 }
 
@@ -491,22 +527,30 @@ private struct RuleRow: View {
     let rule: Rule
     let folderEnabled: Bool
     let edited: Bool
+    let checkboxes: CheckboxColumn
     let setEnabled: (Bool) -> Void
 
-    private var active: Bool { folderEnabled && rule.enabled && !rule.needsReview }
+    private var checked: Bool { rule.enabled && !rule.needsReview }
+
+    private var help: String {
+        [folderEnabled ? nil : "Folder off: this rule doesn't run", RuleText.match(rule), RuleText.target(rule)]
+            .compactMap(\.self).joined(separator: "\n")
+    }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Toggle("", isOn: Binding(get: { rule.enabled && !rule.needsReview }, set: { setEnabled($0) }))
+        HStack(alignment: .ruleName, spacing: 6) {
+            Toggle("", isOn: Binding(get: { checked }, set: { setEnabled($0) }))
                 .toggleStyle(.checkbox)
                 .labelsHidden()
                 .accessibilityLabel("Rule \(rule.name)")
+                .accessibilityHint(folderEnabled ? "" : "The folder is off, so this rule doesn't run")
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minX } action: { checkboxes.measuredRow($0) }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     KindBadge(kind: rule.kind)
                     Text(rule.name)
                         .lineLimit(1)
-                        .foregroundStyle(active ? .primary : .secondary)
+                        .foregroundStyle(checked ? .primary : .secondary)
                     if rule.needsReview {
                         Badge(text: "IMPORTED", color: .orange)
                             .help("Imported from \(rule.imported?.source ?? "an archive"): review it before it can run")
@@ -514,6 +558,7 @@ private struct RuleRow: View {
                         Badge(text: rule.enabled ? "AGENT" : "AGENT · REVIEW", color: .orange)
                     }
                 }
+                .alignmentGuide(.ruleName) { $0[VerticalAlignment.center] }
                 HStack(spacing: 4) {
                     if let method = rule.method, !method.isEmpty, method != "*" {
                         Text(method.uppercased()).fontWeight(.semibold)
@@ -538,7 +583,10 @@ private struct RuleRow: View {
                     .accessibilityLabel("Edited")
             }
         }
-        .help(RuleText.target(rule).map { "\(RuleText.match(rule))\n\($0)" } ?? RuleText.match(rule))
+        // Folder off: the rules keep their checkmarks, but grey, since none of them run.
+        .grayscale(folderEnabled ? 0 : 1)
+        .opacity(folderEnabled ? 1 : 0.55)
+        .help(help)
     }
 }
 
@@ -613,6 +661,7 @@ private struct AgentRuleConfirmation: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Turn on “\(rule.name)”?").font(.title3.bold())
+                .fixedSize(horizontal: false, vertical: true)
             Text("An agent made this rule. Check what it does before it changes your traffic.")
                 .foregroundStyle(.secondary)
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 10, verticalSpacing: 4) {
@@ -623,28 +672,22 @@ private struct AgentRuleConfirmation: View {
                 GridRow {
                     Text("Matches").foregroundStyle(.secondary)
                     Text(RuleText.match(rule)).font(.callout.monospaced()).textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let target = RuleText.target(rule) {
                     GridRow {
                         Text("Does").foregroundStyle(.secondary)
-                        Text(target)
+                        Text(target).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             }
-            let urls = RuleText.urls(in: source)
-            if !urls.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("URLs in the \(rule.kind == .script ? "script" : "body"), requests may be sent there:")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
-                    ForEach(urls, id: \.self) { Text($0).font(.callout.monospaced()).textSelection(.enabled) }
-                }
-            }
+            RuleURLList(urls: RuleText.urls(in: source), place: rule.kind == .script ? "script" : "body")
             Text(rule.kind == .script ? "Script" : "Body").font(.headline)
             CodeTextView(source.isEmpty ? "(empty)" : source, wrapsLines: false,
                          language: rule.kind == .script ? .javascript : SyntaxLanguage.guessJSON(source),
                          accessibilityLabel: "Rule content")
-                .frame(minHeight: 220)
+                .frame(minHeight: 180)
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
             HStack {
                 Spacer()
@@ -655,6 +698,6 @@ private struct AgentRuleConfirmation: View {
             }
         }
         .padding(20)
-        .frame(width: 620, height: 560)
+        .frame(minWidth: 620, idealWidth: 680, maxWidth: 1000, minHeight: 600, idealHeight: 660, maxHeight: 1000)
     }
 }
