@@ -23,14 +23,20 @@ final class AppRouter {
     var helperBannerDismissed = false
 }
 
-/// Domains pinned to the top of the sidebar, kept in UserDefaults.
+/// Domains and apps pinned to the top of the sidebar, kept in UserDefaults.
 @Observable
 final class PinStore {
     private(set) var hosts: [String]
+    /// Pinned apps, by `Client.displayName` (a simulator app is pinned per device, as the sidebar lists it).
+    private(set) var apps: [String]
     private static let key = "pinnedDomains"
+    private static let appsKey = "pinnedApps"
+    private let defaults: UserDefaults
 
-    init() {
-        hosts = UserDefaults.standard.stringArray(forKey: Self.key) ?? []
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        hosts = defaults.stringArray(forKey: Self.key) ?? []
+        apps = defaults.stringArray(forKey: Self.appsKey) ?? []
     }
 
     func isPinned(_ host: String) -> Bool {
@@ -53,7 +59,15 @@ final class PinStore {
         isPinned(host) ? unpin(host) : pin(host)
     }
 
+    func isPinned(app: String) -> Bool { apps.contains(app) }
+
+    func toggle(app: String) {
+        if isPinned(app: app) { apps.removeAll { $0 == app } } else { apps.append(app) }
+        save()
+    }
+
     private func save() {
-        UserDefaults.standard.set(hosts, forKey: Self.key)
+        defaults.set(hosts, forKey: Self.key)
+        defaults.set(apps, forKey: Self.appsKey)
     }
 }

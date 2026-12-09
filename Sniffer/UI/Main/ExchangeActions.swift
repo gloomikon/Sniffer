@@ -274,6 +274,9 @@ final class ExchangeActions {
         } else {
             menu.addItem(ClosureMenuItem("Pin \(host)") { [self] in pins.pin(host) })
         }
+        if let app = exchange.client?.displayName {
+            menu.addItem(ClosureMenuItem("\(pins.isPinned(app: app) ? "Unpin" : "Pin") \(clientListName(app))") { [self] in pins.toggle(app: app) })
+        }
         if isDecodedByList(host) {
             menu.addItem(ClosureMenuItem("Stop Decoding \(host)") { [self] in stopDecoding(host: host) })
         } else if canDecode(host) {

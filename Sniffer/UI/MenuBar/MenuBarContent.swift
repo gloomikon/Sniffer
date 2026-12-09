@@ -48,6 +48,9 @@ struct MenuBarContent: View {
         Menu("Install Certificate on iOS") {
             Button("Simulators…") { open(WindowID.simulatorCertificates) }
         }
+        Menu("Install Certificate on Android") {
+            Button("Devices & Emulators…") { open(WindowID.androidCertificates) }
+        }
         Button("Welcome to Sniffer…") { open(WindowID.onboarding) }
         SettingsLink { Text("Settings…") }
 

@@ -9,6 +9,8 @@ struct CodeTextView: NSViewRepresentable {
     var accessibilityLabel: String = "Text"
     /// Syntax coloring; nil keeps the text plain.
     var language: SyntaxLanguage?
+    /// Highlights what the search field looks for; nil when the view has no search field.
+    var search: TextSearch?
 
     init(text: Binding<String>, isEditable: Bool = true, wrapsLines: Bool = true, language: SyntaxLanguage? = nil,
          accessibilityLabel: String = "Text") {
@@ -20,7 +22,9 @@ struct CodeTextView: NSViewRepresentable {
     }
 
     /// Read-only.
-    init(_ text: String, wrapsLines: Bool = true, language: SyntaxLanguage? = nil, accessibilityLabel: String = "Text") {
+    init(_ text: String, wrapsLines: Bool = true, language: SyntaxLanguage? = nil, search: TextSearch? = nil,
+         accessibilityLabel: String = "Text") {
+        self.search = search
         _text = .constant(text)
         self.isEditable = false
         self.wrapsLines = wrapsLines
@@ -35,7 +39,9 @@ struct CodeTextView: NSViewRepresentable {
         scrollView.hasVerticalScroller = true
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = false
-        let textView = LocalCopyTextView(usingTextLayoutManager: true)
+        // TextKit 1 to read: TextKit 2 guesses the height of lines it hasn't laid out, so long texts jump while
+        // scrolling. Editors keep TextKit 2, where typing in a large text is about twice as fast.
+        let textView = LocalCopyTextView(usingTextLayoutManager: isEditable)
         textView.autoresizingMask = [.width]
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
@@ -67,6 +73,8 @@ struct CodeTextView: NSViewRepresentable {
         textView.string = text
         context.coordinator.shown = text
         context.coordinator.highlight(textView)
+        textView.search = search
+        search?.attach(textView, text: text)
         textView.isEditable = isEditable
         textView.isSelectable = true
         return scrollView
@@ -90,6 +98,7 @@ struct CodeTextView: NSViewRepresentable {
             } else {
                 textView.scroll(.zero)
             }
+            search?.attach(textView, text: text)
         } else if languageChanged {
             context.coordinator.highlight(textView)
         }
@@ -138,6 +147,9 @@ struct CodeTextView: NSViewRepresentable {
 
 /// Cmd-C puts the selection on this Mac's pasteboard only (captured tokens must not reach Universal Clipboard).
 final class LocalCopyTextView: NSTextView {
+    /// The search field that belongs to this text (Cmd-F goes there).
+    weak var search: TextSearch?
+
     override func copy(_ sender: Any?) {
         let range = selectedRange()
         guard range.length > 0 else { return }

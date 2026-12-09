@@ -3,6 +3,7 @@ import SwiftUI
 extension WindowID {
     static let onboarding = "onboarding"
     static let simulatorCertificates = "simulator-certificates"
+    static let androidCertificates = "android-certificates"
     static let sslProxyingList = "ssl-proxying-list"
 }
 

@@ -45,6 +45,8 @@ Shape: one main window — sidebar (apps / domains), request list, detail pane (
 - **Known limit:** apps with certificate pinning or their own network stack may bypass the proxy. Fix later via a Network Extension (transparent proxy).
 - **Visual style:** owner left it to Claude; offer 2 directions in the design.
 
+- **Android:** Certificate → Install Certificate on Android copies the root CA to an emulator or USB device with `adb` and opens its settings. The person confirms there (Android 11+ allows nothing else), adds a debug `networkSecurityConfig` to the app, and sets the device's proxy by hand.
+
 ## Later
 
 - Real iPhone over Wi-Fi (proxy on the Mac's IP + profile with the root CA via local web page / QR).

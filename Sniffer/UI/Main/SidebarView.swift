@@ -2,7 +2,7 @@ import AppKit
 import SnifferCore
 import SwiftUI
 
-/// Source list: Capture (all traffic), Favorites (pinned domains), All (apps with their domains, every domain).
+/// Source list: Capture (all traffic), Favorites (pinned apps and domains), All (apps with their domains, every domain).
 /// An AppKit outline view for dense rows and real app icons. The filter field and the "+" (pin a domain)
 /// live in a bottom bar under the list, never over its rows.
 struct SidebarView: View {
@@ -23,6 +23,7 @@ struct SidebarView: View {
             SidebarOutline(
                 revision: store.revision,
                 pins: pins.hosts,
+                pinnedApps: pins.apps,
                 query: sourceFilter.trimmingCharacters(in: .whitespaces).lowercased(),
                 store: store,
                 actions: actions,
@@ -30,6 +31,13 @@ struct SidebarView: View {
             )
             Divider()
             bottomBar
+        }
+        // Unpinned from anywhere: don't leave the list narrowed to a row that is gone.
+        .onChange(of: pins.apps) {
+            if case .pinnedApp(let name) = selection, !pins.isPinned(app: name) { selection = .all }
+        }
+        .onChange(of: pins.hosts) {
+            if case .pinned(let host) = selection, !pins.isPinned(host) { selection = .all }
         }
         .alert("Pin a domain", isPresented: $addingPin) {
             TextField("api.example.com or *.example.com", text: $newPin)
@@ -75,10 +83,12 @@ struct SidebarView: View {
 struct SidebarData: Equatable {
     var total: Int
     var pinned: [SourceCount]
+    var pinnedApps: [SourceCount]
     var apps: [SourceCount]
     var domains: [SourceCount]
 
-    init(store: TrafficStore, pins: [String], query: String) {
+    init(store: TrafficStore, pins: [String], pinnedApps: [String], query: String) {
+        self.pinnedApps = pinnedApps.map { SourceCount(name: $0, count: store.clientCounts[$0] ?? 0) }
         total = store.exchanges.count
         var apps = store.clientCounts
             .map { SourceCount(name: $0.key, count: $0.value) }
@@ -163,6 +173,7 @@ final class SidebarNode: NSObject {
 struct SidebarOutline: NSViewRepresentable {
     let revision: Int
     let pins: [String]
+    let pinnedApps: [String]
     let query: String
     let store: TrafficStore
     let actions: ExchangeActions
@@ -198,7 +209,7 @@ struct SidebarOutline: NSViewRepresentable {
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         context.coordinator.outline = outline
-        context.coordinator.rebuild(SidebarData(store: store, pins: pins, query: query))
+        context.coordinator.rebuild(SidebarData(store: store, pins: pins, pinnedApps: pinnedApps, query: query))
         context.coordinator.restoreExpansion()
         return scroll
     }
@@ -232,7 +243,7 @@ struct SidebarOutline: NSViewRepresentable {
         /// Traffic changes are coalesced to about four refreshes a second; selection, pins and the filter
         /// text apply on the next run-loop turn.
         func schedule(_ view: SidebarOutline) {
-            let onlyTraffic = view.pins == parent.pins && view.query == parent.query && view.selection == parent.selection
+            let onlyTraffic = view.pins == parent.pins && view.pinnedApps == parent.pinnedApps && view.query == parent.query && view.selection == parent.selection
             parent = view
             guard !scheduled else { return }
             scheduled = true
@@ -246,7 +257,7 @@ struct SidebarOutline: NSViewRepresentable {
 
         private func refresh() {
             guard let outline else { return }
-            let data = SidebarData(store: parent.store, pins: parent.pins, query: parent.query)
+            let data = SidebarData(store: parent.store, pins: parent.pins, pinnedApps: parent.pinnedApps, query: parent.query)
             if data != lastData {
                 let before = structure
                 rebuild(data)
@@ -309,8 +320,14 @@ struct SidebarOutline: NSViewRepresentable {
             capture.children = [make("all", .item(.all), "All Traffic", symbol: "chart.bar.xaxis", count: data.total)]
 
             let favorites = make("group.favorites", .group, "Favorites")
-            let pinned = make("folder.pinned", .folder, "Pinned", symbol: "pin", count: data.pinned.isEmpty ? nil : data.pinned.count)
-            pinned.children = data.pinned.map { pin in
+            let pinned = make("folder.pinned", .folder, "Pinned", symbol: "pin", count: data.pinned.isEmpty && data.pinnedApps.isEmpty ? nil : data.pinned.count + data.pinnedApps.count)
+            pinned.children = data.pinnedApps.map { app in
+                let name = app.name ?? ""
+                let row = make("pinapp." + name, .item(.pinnedApp(name)), clientListName(name), count: app.count)
+                // No traffic yet: nothing to look through for the icon.
+                row.client = app.count > 0 ? client(named: name) : nil
+                return row
+            } + data.pinned.map { pin in
                 make("pin." + (pin.name ?? ""), .item(.pinned(pin.name ?? "")), pin.name ?? "", symbol: "globe", count: pin.count)
             }
             favorites.children = [pinned]
@@ -461,7 +478,7 @@ struct SidebarOutline: NSViewRepresentable {
         private func reloadExpanded(_ node: SidebarNode) {
             DispatchQueue.main.async { [weak self] in
                 guard let self, let outline = self.outline else { return }
-                self.rebuild(SidebarData(store: self.parent.store, pins: self.parent.pins, query: self.parent.query))
+                self.rebuild(SidebarData(store: self.parent.store, pins: self.parent.pins, pinnedApps: self.parent.pinnedApps, query: self.parent.query))
                 self.syncing = true
                 outline.reloadData()
                 self.restoreExpansion()
@@ -484,7 +501,11 @@ struct SidebarOutline: NSViewRepresentable {
             let cell = outlineView.makeView(withIdentifier: id, owner: nil) as? SourceCell ?? SourceCell(identifier: id)
             cell.textField?.stringValue = node.title
             cell.countLabel.stringValue = node.count.map(String.init) ?? ""
-            if case .app = node.kind {
+            let isApp = switch node.kind {
+            case .app, .item(.pinnedApp): true
+            default: false
+            }
+            if isApp {
                 cell.imageView?.image = AppIcons.icon(for: node.client)
                 cell.imageView?.contentTintColor = nil
                 cell.toolTip = node.client?.executablePath ?? node.title
@@ -505,6 +526,10 @@ struct SidebarOutline: NSViewRepresentable {
             let actions = parent.actions
             switch node.kind {
             case .app(let name):
+                if let name {
+                    let pins = actions.pins
+                    menu.addItem(ClosureMenuItem("\(pins.isPinned(app: name) ? "Unpin" : "Pin") \(clientListName(name))") { pins.toggle(app: name) })
+                }
                 if let client = node.client {
                     if actions.isDecoding(app: client) {
                         menu.addItem(ClosureMenuItem("Disable SSL Proxying for All Domains of \(client.listName)") { actions.stopDecoding(app: client) })
@@ -515,9 +540,12 @@ struct SidebarOutline: NSViewRepresentable {
                     menu.addItem(ClosureMenuItem("Enable SSL Proxying for Seen Domains of \(name)",
                                                  enabled: !actions.undecodedHosts(of: name).isEmpty) { actions.decodeAll(from: name) })
                 }
+            case .item(.pinnedApp(let name)):
+                menu.addItem(ClosureMenuItem("Unpin \(clientListName(name))") {
+                    if actions.pins.isPinned(app: name) { actions.pins.toggle(app: name) }
+                })
             case .item(.pinned(let host)):
-                menu.addItem(ClosureMenuItem("Unpin \(host)") { [weak self] in
-                    if self?.parent.selection == .pinned(host) { self?.parent.selection = .all }
+                menu.addItem(ClosureMenuItem("Unpin \(host)") {
                     actions.pins.unpin(host)
                 })
             case .item(.host(let host)), .item(.clientHost(_, let host)):
