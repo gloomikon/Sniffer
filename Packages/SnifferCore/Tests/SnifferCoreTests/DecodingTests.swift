@@ -129,6 +129,9 @@ struct DecodingTests {
             let exchange = try await h.waitForExchange { $0.state == .completed }
             #expect(exchange.statusCode == 401)
             #expect(exchange.appliedRules == ["Rewrite", "Rewrite response"])
+            // What Sniffer shows is what the client got after the rules, not what the origin sent.
+            #expect(String(decoding: exchange.responseBody.data, as: UTF8.self).hasPrefix("seen: hello PATCH /rewrite body=changed"))
+            #expect(String(decoding: exchange.requestBody.data, as: UTF8.self) == "changed")
         }
     }
 

@@ -140,6 +140,16 @@ final class CertificateController {
         }
     }
 
+    /// Copies the certificate to an Android device; the person finishes the installation there.
+    func sendCertificate(to device: AndroidDevices.Device) async throws {
+        guard let pem = try authority?.rootPEM else {
+            throw CocoaError(.fileReadUnknown, userInfo: [NSLocalizedDescriptionKey: "The certificate isn't ready yet."])
+        }
+        try await Task.detached(priority: .userInitiated) {
+            try Self.withFreshPEM(pem) { try AndroidDevices.sendCertificate($0, to: device) }
+        }.value
+    }
+
     func trustOnMac() async {
         guard let pem = try? authority?.rootPEM else { return }
         await perform("mac") {

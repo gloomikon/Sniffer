@@ -10,6 +10,11 @@ struct BodyView: View {
 
     @State private var presentation: BodyPresentation?
     @AppStorage("jsonShowsTree") private var showsTree = false
+    /// Kept while moving between requests, so the same field can be followed from one to the next.
+    @State private var search = TextSearch()
+
+    /// The tree can't be searched: typing shows the text until the field is cleared.
+    private var treeVisible: Bool { showsTree && search.query.isEmpty }
 
     var body: some View {
         Group {
@@ -31,6 +36,12 @@ struct BodyView: View {
         }
     }
 
+    private var searchBar: some View {
+        TextSearchField(search: search, prompt: "Search body")
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+    }
+
     @ViewBuilder
     private func content(_ presentation: BodyPresentation) -> some View {
         VStack(spacing: 0) {
@@ -39,7 +50,10 @@ struct BodyView: View {
                 ContentUnavailableView("No body", systemImage: "doc")
             case .json(let text, let data, _):
                 HStack {
-                    Picker("Format", selection: $showsTree) {
+                    Picker("Format", selection: Binding(get: { treeVisible }, set: { tree in
+                        showsTree = tree
+                        if tree { search.query = "" }
+                    })) {
                         Text("Text").tag(false)
                         Text("Tree").tag(true)
                     }
@@ -47,22 +61,23 @@ struct BodyView: View {
                     .labelsHidden()
                     .fixedSize()
                     .controlSize(.small)
-                    Spacer()
-                    Text("JSON").font(.caption).foregroundStyle(.secondary)
+                    TextSearchField(search: search, prompt: showsTree ? "Search as text" : "Search body")
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
-                if showsTree {
+                if treeVisible {
                     JSONTreeView(data: data, key: key)
                 } else {
-                    CodeTextView(text, language: .json, accessibilityLabel: "JSON body")
+                    CodeTextView(text, language: .json, search: search, accessibilityLabel: "JSON body")
                 }
             case .text(let text, _):
-                CodeTextView(text, accessibilityLabel: "Body")
+                searchBar
+                CodeTextView(text, search: search, accessibilityLabel: "Body")
             case .image(let data, let description, _):
                 ImagePreview(data: data, description: description)
             case .binary(let hex, _):
-                CodeTextView(hex, wrapsLines: false, accessibilityLabel: "Body in hex")
+                searchBar
+                CodeTextView(hex, wrapsLines: false, search: search, accessibilityLabel: "Body in hex")
             case .multipart(let parts, _):
                 MultipartView(parts: parts)
                     .id(key)

@@ -25,7 +25,7 @@ Update later with `git pull && make install`.
 1. The **Welcome to Sniffer** window (opens on first launch; later Window → Welcome to Sniffer) sets everything up with one button:
    - installs the system proxy helper (one admin password prompt). It points the Mac's web proxy at Sniffer and puts your
      previous settings back when you turn it off, quit Sniffer, or Sniffer crashes;
-   - installs Sniffer's root certificate on the booted simulators (later: Certificate → Install Certificate on iOS → Simulators…).
+   - installs Sniffer's root certificate on the booted simulators (later: Certificate → Install Certificate on iOS → Simulators…; for Android: Install Certificate on Android → Devices & Emulators…).
 2. macOS asks for your login password because Sniffer uses the «Sniffer Root CA key» in your Keychain («export» only reads
    its public half; the private key is non-extractable). Click **Always Allow**. If you click Deny, quit and reopen Sniffer to be asked again.
 3. Check that Tools → **Override macOS Proxy** is on (⌥⌘O toggles it) and use your app in the simulator.

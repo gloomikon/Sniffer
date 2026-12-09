@@ -7,6 +7,8 @@ nonisolated enum SidebarItem: Hashable, Sendable {
     case all
     /// A pinned domain pattern: `api.x.com` or `*.x.com`.
     case pinned(String)
+    /// A pinned app, by `Client.displayName`.
+    case pinnedApp(String)
     /// Grouped by `Client.displayName`; `nil` = unknown process.
     case client(String?)
     /// One domain of one app (a child row under Apps).
@@ -167,6 +169,8 @@ nonisolated struct TrafficFilter: Equatable, Sendable {
     func matches(_ exchange: Exchange, _ meta: ExchangeMeta, query: Query) -> Bool {
         switch source {
         case .all: break
+        case .pinnedApp(let name):
+            guard meta.client == name else { return false }
         case .pinned(let pattern):
             guard DecodePolicy.matches(meta.host, pattern: pattern) else { return false }
         case .client(let name):

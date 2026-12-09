@@ -46,6 +46,7 @@ Work from the repo root. Run each step, check its result, and stop at the first 
    3. Check that **Tools → Override macOS Proxy** has a checkmark. Press ⌥⌘O only if it doesn't: the shortcut toggles,
       so pressing it while on turns the proxy **off**.
    4. Only for simulators booted after step 1: **Certificate → Install Certificate on iOS → Simulators…**.
+      Android instead: **Certificate → Install Certificate on Android → Devices & Emulators…**.
    5. Run the app in the simulator. HTTPS rows start encrypted. Select one and click **Enable all domains from "<App>"**
       (or **Enable only this domain**, ⌥↩).
 

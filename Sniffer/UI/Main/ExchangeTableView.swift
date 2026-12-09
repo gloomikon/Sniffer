@@ -457,7 +457,7 @@ struct ExchangeTableView: NSViewRepresentable {
                 break
             }
             let cell = tableView.makeView(withIdentifier: column.identifier, owner: nil) as? LabelCell
-                ?? LabelCell(identifier: column.identifier, withIcon: column == .client || column == .ssl)
+                ?? LabelCell(identifier: column.identifier, withIcon: column == .client || column == .ssl || column == .url)
             let field = cell.label
             field.textColor = .labelColor
             field.alignment = .left
@@ -472,6 +472,10 @@ struct ExchangeTableView: NSViewRepresentable {
                 field.font = Self.monoFont
                 field.stringValue = exchange.url
                 field.toolTip = exchange.url
+                // The space stays empty for other requests, so the URLs line up.
+                cell.icon.image = exchange.appliedRules.isEmpty ? nil : Self.overrideImage
+                cell.icon.toolTip = exchange.appliedRules.isEmpty ? nil : "Changed by: " + exchange.appliedRules.joined(separator: ", ")
+                cell.icon.setAccessibilityLabel(exchange.appliedRules.isEmpty ? nil : "Changed by rules")
             case .client:
                 field.font = Self.monoFont
                 field.stringValue = exchange.client?.listName ?? "–"
@@ -523,6 +527,10 @@ struct ExchangeTableView: NSViewRepresentable {
 
         static let lockImage: NSImage? = NSImage(systemSymbolName: "lock.fill", accessibilityDescription: "HTTPS decoded")?
             .withSymbolConfiguration(.init(pointSize: 10, weight: .regular))
+
+        /// In front of the URL when a rule changed or answered the request.
+        static let overrideImage: NSImage? = NSImage(systemSymbolName: "pencil.circle.fill", accessibilityDescription: "Changed by rules")?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .semibold).applying(.init(paletteColors: [.white, .systemPurple])))
 
         static func sslHelp(_ exchange: Exchange) -> String? {
             guard exchange.url.hasPrefix("https://") else { return nil }
@@ -602,7 +610,7 @@ final class ExchangeNSTableView: NSTableView {
     }
 }
 
-/// Text, optionally after a 16 pt icon (Client column).
+/// Text, optionally after a 16 pt icon (Client column; mark of a changed request before its URL).
 private final class LabelCell: NSTableCellView {
     let label = NSTextField(labelWithString: "")
     let icon = NSImageView()

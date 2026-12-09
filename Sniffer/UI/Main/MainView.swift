@@ -77,8 +77,12 @@ struct MainView: View {
             Text(actions.errorMessage ?? "")
         }
         .background {
-            // Cmd+F opens the filter row and focuses its search field.
+            // Cmd+F opens the filter row and focuses its search field; inside a body it searches that body.
             Button("Find") {
+                if let search = TextSearch.fieldInUse ?? (NSApp.keyWindow?.firstResponder as? LocalCopyTextView)?.search {
+                    search.focus()
+                    return
+                }
                 showingFilterRow = true
                 DispatchQueue.main.async { searchFocused = true }
             }

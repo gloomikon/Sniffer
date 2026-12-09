@@ -52,6 +52,11 @@ struct SnifferApp: App {
         }
         .defaultSize(width: 720, height: 460)
 
+        Window("Android Certificates", id: WindowID.androidCertificates) {
+            AndroidCertificatesView(certificates: model.certificates, port: model.capture.port ?? model.settings.port)
+        }
+        .defaultSize(width: 640, height: 720)
+
         Window("SSL Proxying List", id: WindowID.sslProxyingList) {
             SSLProxyingListView(certificates: model.certificates, traffic: model.capture.store)
         }
@@ -122,6 +127,9 @@ private struct CertificateCommands: Commands {
                 .disabled(certificates.status != .ready || certificates.trustedOnMac || certificates.busy.contains("mac"))
             Menu("Install Certificate on iOS") {
                 OpenWindowButton(title: "Simulators…", id: WindowID.simulatorCertificates)
+            }
+            Menu("Install Certificate on Android") {
+                OpenWindowButton(title: "Devices & Emulators…", id: WindowID.androidCertificates)
             }
             Divider()
             Button("Export Certificate…") { exportCertificate() }

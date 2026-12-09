@@ -329,9 +329,15 @@ private struct RawView: View {
     let side: MessageSide
     let exchange: Exchange
     @State private var text = ""
+    @State private var search = TextSearch()
 
     var body: some View {
-        CodeTextView(text, accessibilityLabel: "Raw \(side.rawValue)")
+        VStack(spacing: 0) {
+            TextSearchField(search: search, prompt: "Search raw \(side.rawValue)")
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+            CodeTextView(text, search: search, accessibilityLabel: "Raw \(side.rawValue)")
+        }
             .task(id: "\(exchange.id)-\(side.rawValue)-\(bodySize)-\(exchange.statusCode ?? 0)") {
                 let exchange = exchange
                 let side = side
