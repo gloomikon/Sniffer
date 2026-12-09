@@ -245,7 +245,7 @@ private struct RecordButton: View {
             capture.isRecording.toggle()
         } label: {
             Label(capture.isRecording ? "Pause" : "Record",
-                  systemImage: capture.isRecording ? "pause.fill" : "record.circle")
+                  systemImage: capture.isRecording ? "pause.circle" : "record.circle")
         }
         .help(capture.isRecording ? "Pause recording: traffic still flows, new requests aren't listed" : "Resume recording")
     }
