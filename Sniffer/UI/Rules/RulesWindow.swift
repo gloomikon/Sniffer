@@ -21,6 +21,7 @@ struct RulesWindow: View {
     @State private var reviewing: ReviewRequest?
     @State private var exporting: RuleFolder?
     @State private var checkboxes = CheckboxColumn()
+    @AppStorage("rulesLogSplit") private var logSplit = 0.75
 
     private var rules: RulesController { model.rules }
     private var nav: RulesNavigation { RulesNavigation.shared }
@@ -36,9 +37,11 @@ struct RulesWindow: View {
         @Bindable var nav = nav
         NavigationSplitView {
             sidebar(selection: $router.selectedRuleID)
-                .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 460)
+                .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 400)
         } detail: {
-            VSplitView {
+            // Not VSplitView: it passes the editor's minimum width on to the window, which then pushes the
+            // sidebar off the left edge when the window is narrow.
+            ResizableSplit(axis: .vertical, fraction: $logSplit, minFirst: 300, minSecond: 100) {
                 VStack(spacing: 0) {
                     if let failure = rules.failure {
                         Banner(text: failure, color: .red)
@@ -52,9 +55,9 @@ struct RulesWindow: View {
                         emptyDetail
                     }
                 }
-                .frame(minHeight: 300, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } second: {
                 RuleLogsView(rules: rules, selectedRuleID: router.selectedRuleID)
-                    .frame(minHeight: 100, idealHeight: 170)
             }
         }
         .searchable(text: $nav.searchText, placement: .sidebar, prompt: "Filter rules")

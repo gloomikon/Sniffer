@@ -62,6 +62,8 @@ struct RuleEditorView: View {
                             Text(Self.kindDescription(draft.kind))
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.leading)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     if let imported = rule.imported {
@@ -71,6 +73,8 @@ struct RuleEditorView: View {
                                 Text("From \(imported.source). It can't run until you review it.")
                                     .font(.callout)
                                     .foregroundStyle(.secondary)
+                                    .multilineTextAlignment(.leading)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 Button("Review…") { onSetEnabled(rule, true) }
                             }
                         }
@@ -81,6 +85,7 @@ struct RuleEditorView: View {
                                 Badge(text: "AGENT", color: .orange)
                                 if !rule.enabled {
                                     Text("Review it, then turn it on.").font(.callout).foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
                                 }
                             }
                         }
@@ -110,6 +115,7 @@ struct RuleEditorView: View {
                     Text("Edited — saved when you switch rules or close the window")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                        .lineLimit(2)
                 }
                 Button("Revert") { load(from: rule) }
                     .disabled(!isDirty)
