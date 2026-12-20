@@ -22,6 +22,12 @@ struct RulesWindow: View {
     @State private var exporting: RuleFolder?
     @State private var checkboxes = CheckboxColumn()
     @AppStorage("rulesLogSplit") private var logSplit = 0.75
+    /// Width of the whole split view; the sidebar may take all of it except room for the editor.
+    @State private var splitWidth: CGFloat = 1100
+
+    /// The editor keeps at least this much width, so a wide sidebar never pushes it out of a narrow window.
+    private static let minDetailWidth: CGFloat = 320
+    private var sidebarMaxWidth: CGFloat { max(320, splitWidth - Self.minDetailWidth) }
 
     private var rules: RulesController { model.rules }
     private var nav: RulesNavigation { RulesNavigation.shared }
@@ -37,7 +43,7 @@ struct RulesWindow: View {
         @Bindable var nav = nav
         NavigationSplitView {
             sidebar(selection: $router.selectedRuleID)
-                .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 900)
+                .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: sidebarMaxWidth)
         } detail: {
             // Not VSplitView: it passes the editor's minimum width on to the window, which then pushes the
             // sidebar off the left edge when the window is narrow.
@@ -60,6 +66,7 @@ struct RulesWindow: View {
                 RuleLogsView(rules: rules, selectedRuleID: router.selectedRuleID)
             }
         }
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { splitWidth = $0 }
         .searchable(text: $nav.searchText, placement: .sidebar, prompt: "Filter rules")
         .navigationTitle(nav.kindFilter.map(Self.windowTitle) ?? "Rules")
         .navigationSubtitle(subtitle)
