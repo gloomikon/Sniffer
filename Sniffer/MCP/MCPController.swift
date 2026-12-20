@@ -49,7 +49,11 @@ final class MCPBridge {
         self.settings = settings
     }
 
-    var revealSecrets: Bool { settings.mcpRevealSecrets }
+    /// nil when the owner chose to reveal secrets.
+    var masker: SecretMasker? {
+        guard !settings.mcpRevealSecrets else { return nil }
+        return SecretMasker(masksIPAddresses: settings.mcpMaskIPAddresses, masksPathTokens: settings.mcpMaskPathTokens)
+    }
     var agentMayEnableRules: Bool { settings.agentMayEnableRules }
     var ruleStore: RuleStore? { rules.store }
     var engine: RuleEngine? { rules.engine }
@@ -88,7 +92,7 @@ nonisolated struct AppControlHandler: ControlHandler {
 
     func handle(method: String, params: JSONValue) async throws -> JSONValue {
         guard let known = ControlMethod(rawValue: method) else { throw ControlError.methodNotFound(method) }
-        let masker: SecretMasker? = await bridge.revealSecrets ? nil : SecretMasker.standard
+        let masker = await bridge.masker
         switch known {
         case .listRequests:
             let p: ListRequestsParams = try decode(params)
@@ -357,10 +361,12 @@ nonisolated struct AppControlHandler: ControlHandler {
         return id
     }
 
-    /// With masking on, search sees only the masked URL: otherwise probing "token=a", "token=b"… would leak it.
+    /// With masking on, search and host filters see only the masked values: otherwise probing "token=a",
+    /// "token=b"… (or one IP digit at a time) would leak them.
     private static func matches(_ exchange: Exchange, _ p: ListRequestsParams, masker: SecretMasker?) -> Bool {
         let url = masker?.maskURL(exchange.url) ?? exchange.url
-        if let host = p.host, !host.isEmpty, !exchange.host.localizedCaseInsensitiveContains(host) { return false }
+        let exchangeHost = masker?.maskHost(exchange.host) ?? exchange.host
+        if let host = p.host, !host.isEmpty, !exchangeHost.localizedCaseInsensitiveContains(host) { return false }
         if let app = p.app, !app.isEmpty, !(exchange.client?.displayName.localizedCaseInsensitiveContains(app) ?? false) { return false }
         if let method = p.method, !method.isEmpty, exchange.method.caseInsensitiveCompare(method) != .orderedSame { return false }
         if let search = p.search, !search.isEmpty, !url.localizedCaseInsensitiveContains(search) { return false }

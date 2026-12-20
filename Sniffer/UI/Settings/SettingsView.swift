@@ -178,6 +178,16 @@ private struct AgentSettings: View {
                     Text("Reveal secrets to the agent")
                     Text("Off: Authorization, Cookie, Set-Cookie and token-like values are masked before the agent sees them. Turns itself off when Sniffer quits.")
                 }
+                Toggle(isOn: $settings.mcpMaskIPAddresses) {
+                    Text("Mask IP addresses")
+                    Text("Public IPv4 addresses and fields such as ip, geo_ip or X-Forwarded-For. Private and loopback addresses stay readable.")
+                }
+                .disabled(settings.mcpRevealSecrets)
+                Toggle(isOn: $settings.mcpMaskPathTokens) {
+                    Text("Mask tokens in URL paths")
+                    Text("Long random-looking path segments, such as signed video or CDN links.")
+                }
+                .disabled(settings.mcpRevealSecrets)
                 if settings.mcpRevealSecrets {
                     Label("Everything the agent reads is sent to its model provider, including tokens and cookies.",
                           systemImage: "exclamationmark.triangle.fill")

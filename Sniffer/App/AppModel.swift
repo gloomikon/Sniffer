@@ -136,6 +136,12 @@ final class AppSettings {
     /// Never saved: each launch starts masked, so nothing outside the app (e.g. `defaults write`) can turn it on.
     var mcpRevealSecrets = false
 
+    /// On: IP-named fields and public IPv4 addresses are masked too. Never saved, like `mcpRevealSecrets`.
+    var mcpMaskIPAddresses = true
+
+    /// On: long random-looking URL path segments (signed CDN links) are masked too. Never saved.
+    var mcpMaskPathTokens = true
+
     /// Name of the trial Dock icon (`DockIcon.choices`); empty = bundled AppIcon.
     var dockIcon: String {
         didSet { defaults.set(dockIcon, forKey: "dockIcon") }

@@ -13,7 +13,11 @@ import Foundation
 /// - bodies that do not parse as JSON (cut, NDJSON, SSE, XSSI-prefixed): `"key": "value"` pairs (also escaped
 ///   and unterminated), `"key": 123` and `key=value`;
 /// - JWT-looking strings anywhere in text (`eyJ….….…`);
-/// - `user:pass@` in URLs.
+/// - `user:pass@` in URLs;
+/// - IP addresses (`masksIPAddresses`): fields named like `ip`, `geo_ip`, `X-Forwarded-For`, and public IPv4
+///   literals anywhere in text (private, loopback and `x.x.x.0` addresses stay readable);
+/// - signed-token path segments (`masksPathTokens`): long random-looking segments of URL paths, in URLs and
+///   in URLs found in text (`/a6836101…:2026…:V3hL…==/1/2.mp4`).
 public struct SecretMasker: Sendable {
     public static let standard = SecretMasker()
 
@@ -36,10 +40,25 @@ public struct SecretMasker: Sendable {
     /// Content types whose non-UTF-8 bytes may be passed on as base64 when masking.
     static let binaryTypePrefixes = ["image/", "video/", "audio/", "font/", "application/octet-stream"]
 
-    public let extraSensitiveNames: Set<String>
+    /// Normalized field and header names whose value is an IP address.
+    public static let ipFieldNames: Set<String> = [
+        "ip", "ipaddr", "ipaddress", "ipv4", "ipv6", "clientip", "remoteip", "remoteaddr", "remoteaddress",
+        "userip", "geoip", "realip", "xrealip", "publicip", "lastip", "originip", "sourceip", "srcip",
+        "forwardedfor", "xforwardedfor", "cfconnectingip", "trueclientip",
+    ]
 
-    public init(extraSensitiveNames: Set<String> = []) {
+    public let extraSensitiveNames: Set<String>
+    /// Masks IP-named fields and public IPv4 literals.
+    public let masksIPAddresses: Bool
+    /// Masks long random-looking segments of URL paths (signed CDN links).
+    public let masksPathTokens: Bool
+    /// Set for version-like fields: IP-named fields still mask, bare IPv4 literals do not.
+    private var ipv4LiteralsOff = false
+
+    public init(extraSensitiveNames: Set<String> = [], masksIPAddresses: Bool = true, masksPathTokens: Bool = true) {
         self.extraSensitiveNames = Set(extraSensitiveNames.map(Self.normalize))
+        self.masksIPAddresses = masksIPAddresses
+        self.masksPathTokens = masksPathTokens
     }
 
     // MARK: - Primitives
@@ -67,6 +86,7 @@ public struct SecretMasker: Sendable {
         let normalized = Self.normalize(name)
         guard !normalized.isEmpty else { return false }
         if Self.sensitiveNames.contains(normalized) || extraSensitiveNames.contains(normalized) { return true }
+        if masksIPAddresses, Self.ipFieldNames.contains(normalized) { return true }
         return Self.sensitiveSuffixes.contains { normalized.hasSuffix($0) }
     }
 
@@ -124,7 +144,8 @@ public struct SecretMasker: Sendable {
         default:
             if isSensitiveHeaderName(name) { return Self.mask(value) }
             if Self.urlHeaders.contains(lower) { return maskURL(value) }
-            return maskJWTs(in: value)
+            let literals = Self.isVersionLikeName(name) ? withoutIPv4Literals : self
+            return literals.maskLiterals(in: maskJWTs(in: value))
         }
     }
 
@@ -167,6 +188,8 @@ public struct SecretMasker: Sendable {
             let query = String(result[queryStart..<queryEnd])
             result.replaceSubrange(queryStart..<queryEnd, with: maskFormEncoded(query))
         }
+        if masksPathTokens { result = maskPathTokens(inURL: result) }
+        if masksIPAddresses { result = maskIPv4(in: result) }
         return maskJWTs(in: result)
     }
 
@@ -241,7 +264,8 @@ public struct SecretMasker: Sendable {
         case .object(let object):
             var result: [String: JSONValue] = [:]
             for (key, child) in object {
-                result[key] = isSensitiveFieldName(key) ? maskEverything(child) : maskJSON(child)
+                let inner = Self.isVersionLikeName(key) ? withoutIPv4Literals : self
+                result[key] = isSensitiveFieldName(key) ? maskEverything(child) : inner.maskJSON(child)
             }
             return .object(result)
         case .array(let array): return .array(array.map(maskJSON))
@@ -265,7 +289,8 @@ public struct SecretMasker: Sendable {
         if let dictionary = object as? [String: Any] {
             var result: [String: Any] = [:]
             for (key, child) in dictionary {
-                result[key] = isSensitiveFieldName(key) ? maskAllScalars(child) : maskJSONObject(child)
+                let inner = Self.isVersionLikeName(key) ? withoutIPv4Literals : self
+                result[key] = isSensitiveFieldName(key) ? maskAllScalars(child) : inner.maskJSONObject(child)
             }
             return result
         }
@@ -297,7 +322,114 @@ public struct SecretMasker: Sendable {
             result = maskValueGroup(Self.jsonNumberPairRegex, in: result)
         }
         if result.contains("=") { result = maskValueGroup(Self.assignmentRegex, in: result) }
-        return maskJWTs(in: result)
+        return maskLiterals(in: maskJWTs(in: result))
+    }
+
+    /// Value-based passes that do not depend on a field name: path tokens in URLs, then public IPv4.
+    func maskLiterals(in text: String) -> String {
+        var result = text
+        if masksPathTokens, result.contains(":/") || result.contains(":\\/") {
+            result = Self.replace(Self.textURLRegex, in: result) { groups in
+                // Sentence punctuation after a URL is not part of it.
+                let whole = groups[0] ?? ""
+                let trailing = whole.reversed().prefix { ".,;:!?".contains($0) }.count
+                return maskPathTokens(inURL: String(whole.dropLast(trailing))) + String(whole.suffix(trailing))
+            }
+        }
+        if masksIPAddresses, !ipv4LiteralsOff { result = maskIPv4(in: result) }
+        return result
+    }
+
+    // MARK: - IP addresses
+
+    /// Masks public IPv4 literals. Private, loopback, link-local, CGNAT, multicast and `x.x.x.0`
+    /// (network addresses and version strings such as `Chrome/158.0.0.0`) stay readable.
+    public func maskIPv4(in text: String) -> String {
+        guard text.contains(".") else { return text }
+        return Self.replace(Self.ipv4Regex, in: text) { groups in
+            let whole = groups[0] ?? ""
+            let octets = groups[1...4].compactMap { $0.flatMap { Int($0) } }
+            guard octets.count == 4, Self.isPublicIPv4(octets) else { return whole }
+            return Self.mask(whole)
+        }
+    }
+
+    /// A host as the agent may see it: a public IPv4 host is masked.
+    public func maskHost(_ host: String) -> String {
+        masksIPAddresses ? maskIPv4(in: host) : host
+    }
+
+    /// Fields whose value is a version, not an address (`version`, `appVersion`, `build`, `User-Agent`).
+    static func isVersionLikeName(_ name: String) -> Bool {
+        let normalized = normalize(name)
+        return ["version", "build", "agent"].contains { normalized.contains($0) }
+    }
+
+    /// The same masker without the IPv4 pass, for version-like fields.
+    var withoutIPv4Literals: SecretMasker {
+        guard masksIPAddresses else { return self }
+        var copy = self
+        copy.ipv4LiteralsOff = true
+        return copy
+    }
+
+    static func isPublicIPv4(_ o: [Int]) -> Bool {
+        guard o.count == 4, o.allSatisfy({ (0...255).contains($0) }) else { return false }
+        let (a, b, d) = (o[0], o[1], o[3])
+        if a == 0 || a == 10 || a == 127 || a >= 224 || d == 0 { return false }
+        if a == 169 && b == 254 { return false }
+        if a == 172 && (16...31).contains(b) { return false }
+        if a == 192 && b == 168 { return false }
+        if a == 100 && (64...127).contains(b) { return false }
+        return true
+    }
+
+    // MARK: - Path tokens
+
+    /// Masks token-like segments of a URL's path; the scheme, host, query and fragment stay as they are.
+    /// Also handles JSON-escaped URLs (`https:\/\/host\/seg`).
+    public func maskPathTokens(inURL url: String) -> String {
+        // The earliest separator: a later plain `://` may sit in the query of an escaped URL.
+        let separators = [url.range(of: "://"), url.range(of: ":\\/\\/")].compactMap { $0 }
+        guard let separator = separators.min(by: { $0.lowerBound < $1.lowerBound }) else { return url }
+        let afterScheme = separator.upperBound
+        guard let pathStart = url[afterScheme...].firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }),
+              url[pathStart] == "/" else { return url }
+        let pathEnd = url[pathStart...].firstIndex(where: { $0 == "?" || $0 == "#" }) ?? url.endIndex
+        let segments = url[pathStart..<pathEnd].split(separator: "/", omittingEmptySubsequences: false).map { segment -> String in
+            // In a JSON-escaped URL a segment ends with the backslash of the next `\/`.
+            let escaped = segment.hasSuffix("\\")
+            let core = escaped ? String(segment.dropLast()) : String(segment)
+            guard Self.isTokenSegment(core) else { return String(segment) }
+            return Self.mask(core) + (escaped ? "\\" : "")
+        }
+        var result = url
+        result.replaceSubrange(pathStart..<pathEnd, with: segments.joined(separator: "/"))
+        return result
+    }
+
+    private static let tokenSegmentCharacters = Set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_~.+=:%,")
+
+    /// A path segment that looks like a signature or token rather than a name: 32+ characters, URL-safe,
+    /// not a UUID or pure hex, with a run of 24+ letters and digits that mixes at least 3 of each.
+    static func isTokenSegment(_ segment: String) -> Bool {
+        guard segment.count >= 32, segment.allSatisfy(tokenSegmentCharacters.contains) else { return false }
+        if segment.count == 36, UUID(uuidString: segment) != nil { return false }
+        // Pure hex is usually an id, a commit or a content hash; signed links carry non-hex characters.
+        if segment.allSatisfy(\.isHexDigit) { return false }
+        var run = (length: 0, letters: 0, digits: 0)
+        for character in segment {
+            if character.isASCII && character.isLetter {
+                run.length += 1; run.letters += 1
+            } else if character.isASCII && character.isNumber {
+                run.length += 1; run.digits += 1
+            } else {
+                run = (0, 0, 0)
+                continue
+            }
+            if run.length >= 24 && run.letters >= 3 && run.digits >= 3 { return true }
+        }
+        return false
     }
 
     /// Replaces every JWT-looking substring.
@@ -340,6 +472,10 @@ public struct SecretMasker: Sendable {
     private static let jsonNumberPairRegex = regex(#""([^"\\\r\n]{1,128})"\s*:\s*(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)"#)
     /// name=value
     private static let assignmentRegex = regex(#"(?<![A-Za-z0-9_.\-])([A-Za-z0-9_.\-]{1,128})=([^&\s;,"'<>]+)"#)
+    /// An IPv4 literal not glued to other digits, dots or word characters, and not a `Name/1.2.3.4` version.
+    private static let ipv4Regex = regex(#"(?<![\w.])(?<!\w/)(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?!\d|\.\d)"#)
+    /// An absolute http(s) URL in text, also JSON-escaped (`https:\/\/…`).
+    private static let textURLRegex = regex(#"https?:(?:\\?/){2}[^\s"'<>()\[\]{}`^|]+"#)
     /// <url>
     private static let angleURLRegex = regex(#"<([^>]*)>"#)
     /// A JS string literal with more than 20 characters of content.
@@ -387,6 +523,7 @@ public struct SecretMasker: Sendable {
     public func mask(_ summary: RequestSummary) -> RequestSummary {
         var copy = summary
         copy.url = maskURL(summary.url)
+        copy.host = maskHost(summary.host)
         return copy
     }
 
