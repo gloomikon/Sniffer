@@ -37,7 +37,7 @@ struct RulesWindow: View {
         @Bindable var nav = nav
         NavigationSplitView {
             sidebar(selection: $router.selectedRuleID)
-                .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 400)
+                .navigationSplitViewColumnWidth(min: 280, ideal: 320, max: 900)
         } detail: {
             // Not VSplitView: it passes the editor's minimum width on to the window, which then pushes the
             // sidebar off the left edge when the window is narrow.

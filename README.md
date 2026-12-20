@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="Sniffer/Assets.xcassets/AltIconSage.imageset/icon.png" width="160" alt="Sniffer icon: a hedgehog sniffing the air">
+  <img src="Sniffer/Assets.xcassets/AppIcon.appiconset/icon_512x512@2x.png" width="160" alt="Sniffer icon: a hedgehog sniffing the air">
 </p>
 
 <h1 align="center">Sniffer</h1>
