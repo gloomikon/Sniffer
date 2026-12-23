@@ -97,12 +97,6 @@ private struct GeneralSettings: View {
                     Text(message).font(.callout).foregroundStyle(.red)
                 }
             }
-            Section("App icon (trial)") {
-                IconPicker(selection: Bindable(model.settings).dockIcon)
-                Text("Changes the Dock icon while Sniffer runs.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
         }
         .formStyle(.grouped)
         .onAppear { portText = String(model.settings.port) }
@@ -285,33 +279,6 @@ private struct CopyableSnippet: View {
             .accessibilityLabel(help)
         }
         .onChange(of: text) { copied = false }
-    }
-}
-
-private struct IconPicker: View {
-    @Binding var selection: String
-
-    var body: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.fixed(62), spacing: 6), count: 7), spacing: 6) {
-            ForEach(DockIcon.choices, id: \.self) { name in
-                Button {
-                    selection = name
-                    DockIcon.apply(name)
-                } label: {
-                    Image(nsImage: DockIcon.image(name) ?? NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath))
-                        .resizable()
-                        .frame(width: 56, height: 56)
-                        .padding(3)
-                        .background(
-                            RoundedRectangle(cornerRadius: 12)
-                                .strokeBorder(selection == name ? Color.accentColor : .clear, lineWidth: 2)
-                        )
-                }
-                .buttonStyle(.plain)
-                .help(name.isEmpty ? "Default" : name)
-                .accessibilityLabel(name.isEmpty ? "Default icon" : "\(name) icon")
-            }
-        }
     }
 }
 

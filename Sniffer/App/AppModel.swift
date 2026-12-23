@@ -142,11 +142,6 @@ final class AppSettings {
     /// On: long random-looking URL path segments (signed CDN links) are masked too. Never saved.
     var mcpMaskPathTokens = true
 
-    /// Name of the trial Dock icon (`DockIcon.choices`); empty = bundled AppIcon.
-    var dockIcon: String {
-        didSet { defaults.set(dockIcon, forKey: "dockIcon") }
-    }
-
     /// Off: rules an agent creates or edits stay disabled until the owner turns them on.
     var agentMayEnableRules: Bool {
         didSet { defaults.set(agentMayEnableRules, forKey: "agentMayEnableRules") }
@@ -164,7 +159,7 @@ final class AppSettings {
         mcpEnabled = defaults.bool(forKey: "mcpEnabled")
         defaults.removeObject(forKey: "mcpRevealSecrets")
         agentMayEnableRules = defaults.bool(forKey: "agentMayEnableRules")
-        let icon = defaults.string(forKey: "dockIcon") ?? ""
-        dockIcon = DockIcon.choices.contains(icon) ? icon : ""
+        // Left over from the removed icon picker.
+        defaults.removeObject(forKey: "dockIcon")
     }
 }
