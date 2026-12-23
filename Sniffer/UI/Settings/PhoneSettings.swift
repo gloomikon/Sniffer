@@ -7,6 +7,7 @@ struct PhoneSettings: View {
     let phone: PhoneLink
     let agentAccess: Bool
     @State private var confirmingUnpair = false
+    @State private var confirmingNewCode = false
 
     var body: some View {
         Form {
@@ -38,8 +39,13 @@ struct PhoneSettings: View {
                 }
             } else if phone.isPaired {
                 Section {
-                    LabeledContent("iPhone", value: phone.phoneName ?? "iPhone")
                     status
+                    if phone.status != .connected, let lastSeen = phone.lastSeen {
+                        LabeledContent("Last connected") { Text(lastSeen, format: .relative(presentation: .named)) }
+                    }
+                    if phone.waitingEdits > 0 {
+                        LabeledContent("Rewrites waiting") { Text("\(phone.waitingEdits). Open Sniffer on the iPhone.") }
+                    }
                     LabeledContent("Requests received") {
                         HStack {
                             Text(phone.requestCount, format: .number)
@@ -52,11 +58,17 @@ struct PhoneSettings: View {
                     }
                 }
                 Section {
+                    Button("Pair Again…") { confirmingNewCode = true }
+                        .confirmationDialog("Show a new code?", isPresented: $confirmingNewCode) {
+                            Button("Show New Code") { phone.pair() }
+                        } message: {
+                            Text("The iPhone paired now is disconnected. Its requests and the rewrites it has not received yet are removed from this Mac.")
+                        }
                     Button("Unpair iPhone…", role: .destructive) { confirmingUnpair = true }
                         .confirmationDialog("Unpair this iPhone?", isPresented: $confirmingUnpair) {
                             Button("Unpair", role: .destructive) { phone.unpair() }
                         } message: {
-                            Text("Its requests are removed from this Mac. Rewrites already on the iPhone stay there.")
+                            Text("Its requests and the rewrites it has not received yet are removed from this Mac. Rewrites already on the iPhone stay there.")
                         }
                 } footer: {
                     Text("Requests from the iPhone are kept in memory until Sniffer quits.")
@@ -64,8 +76,10 @@ struct PhoneSettings: View {
             } else {
                 Section {
                     Text("Let a coding agent on this Mac see what your iPhone captures and make rewrites for it.")
-                    Button("Pair iPhone") { phone.pair() }
-                    if case .failed = phone.status { status }
+                    Button { phone.pair() } label: { Text("Pair iPhone").bold().foregroundStyle(.white) }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                    if let failure = phone.pairingFailure { Text(failure).foregroundStyle(.red).textSelection(.enabled) }
                 } footer: {
                     Text("Sniffer then listens on your local network. The connection is encrypted, and only the iPhone that scanned the code can connect.")
                 }

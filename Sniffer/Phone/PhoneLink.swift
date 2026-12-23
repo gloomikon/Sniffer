@@ -15,6 +15,10 @@ final class PhoneLink {
     }
 
     private(set) var status = Status.off
+    /// Why pairing could not start.
+    private(set) var pairingFailure: String?
+    /// Agent edits the phone has not received yet.
+    private(set) var waitingEdits = 0
     /// Shown as a QR code until a phone connects with it.
     private(set) var codeToScan: PairingCode?
     /// Nil until a phone connected for the first time.
@@ -72,6 +76,7 @@ final class PhoneLink {
         lastSeen = saved?.lastSeen
         decryptedDomains = saved?.decryptedDomains ?? []
         mayEnableRules = saved?.mayEnableRules ?? false
+        waitingEdits = rules?.waitingCount ?? 0
     }
 
     // MARK: Pairing
@@ -87,7 +92,7 @@ final class PhoneLink {
                 serve: { [weak self] connection in await self?.serve(connection, code: code) }
             )
             self.listener = listener
-            status = .waiting
+            updateStatus()
         } catch {
             status = .failed("\(error)")
         }
@@ -111,7 +116,7 @@ final class PhoneLink {
             try save()
         } catch {
             saved = nil
-            status = .failed("The pairing could not be saved. \(error.localizedDescription)")
+            pairingFailure = "The pairing could not be saved. \(error.localizedDescription)"
             return
         }
         start()
@@ -120,12 +125,14 @@ final class PhoneLink {
     func unpair() {
         stop()
         saved = nil
+        pairingFailure = nil
         codeToScan = nil
         phoneName = nil
         lastSeen = nil
         decryptedDomains = []
         mayEnableRules = false
         rules?.reset()
+        waitingEdits = 0
         try? FileManager.default.removeItem(at: file)
         clearTraffic()
         ids = [:]
@@ -159,6 +166,8 @@ final class PhoneLink {
                 try? await Task.sleep(for: .seconds(5))
                 guard let self, self.listener === listener, self.listenerFailure != nil else { return }
                 self.stop()
+                // Shown until the new listener works.
+                self.listenerFailure = reason
                 self.start()
             }
         }
@@ -201,6 +210,7 @@ final class PhoneLink {
                 case .rules(let list, let decrypted, let mayEnable):
                     mayEnableRules = mayEnable
                     rules?.received(list)
+                    waitingEdits = rules?.waitingCount ?? 0
                     decryptedDomains = decrypted
                     if rulesConnection !== connection {
                         rulesConnection = connection
@@ -212,6 +222,7 @@ final class PhoneLink {
                     // The phone's rules follow, and with them the edits made meanwhile go out.
                     isAwaitingAnswer = false
                     rules?.finished(done: done, refused: refused)
+                    waitingEdits = rules?.waitingCount ?? 0
                 case .hello, .have, .edits: return
                 }
             }
@@ -232,6 +243,7 @@ final class PhoneLink {
 
     /// Call after an agent changed a rule in `rules`.
     func rulesEdited() {
+        waitingEdits = rules?.waitingCount ?? 0
         guard let connection = rulesConnection else { return }
         Task { try? await sendEdits(on: connection) }
     }
