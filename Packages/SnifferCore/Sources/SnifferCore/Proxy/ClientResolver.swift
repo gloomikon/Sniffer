@@ -1,3 +1,4 @@
+#if os(macOS)
 import Darwin
 import Foundation
 import Synchronization
@@ -121,3 +122,11 @@ final class ClientResolver: Sendable {
             ?? bundle.bundleURL.deletingPathExtension().lastPathComponent
     }
 }
+#else
+/// iOS has no API for finding the process behind a socket: clients stay unknown.
+final class ClientResolver: Sendable {
+    func resolve(sourcePort: Int, proxyPort: Int, completion: @escaping @Sendable (Client?) -> Void) {
+        completion(nil)
+    }
+}
+#endif

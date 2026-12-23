@@ -6,7 +6,7 @@ XCB = xcodebuild -project $(PROJECT) -scheme Sniffer -destination 'platform=macO
 SWIFT_TEST = perl -e 'alarm 900; exec @ARGV' swift test
 PACKAGES = Packages/SnifferCore Packages/SnifferRules Packages/SnifferMCP
 
-.PHONY: doctor open generate build test core-test package-test run install
+.PHONY: doctor open generate build test core-test package-test ios-check run install
 
 # Checks Xcode, XcodeGen and macOS before building. Changes nothing.
 doctor:
@@ -28,6 +28,10 @@ test: package-test generate
 # Fast: only the Swift packages, no Xcode project.
 package-test:
 	@for p in $(PACKAGES); do echo "== $$p"; (cd $$p && $(SWIFT_TEST)) || exit 1; done
+
+# The iOS app (separate repo) reuses these two packages: check they still build for iOS.
+ios-check:
+	@for p in SnifferCore SnifferRules; do echo "== $$p (iOS)"; (cd Packages/$$p && xcodebuild -quiet -scheme $$p -destination 'generic/platform=iOS' -derivedDataPath ../../$(DERIVED)/ios-$$p CODE_SIGNING_ALLOWED=NO build) || exit 1; done
 
 core-test:
 	cd Packages/SnifferCore && $(SWIFT_TEST)

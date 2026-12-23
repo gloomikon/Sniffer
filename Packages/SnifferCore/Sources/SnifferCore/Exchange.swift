@@ -75,9 +75,9 @@ public struct Header: Sendable, Hashable {
     }
 }
 
-/// A captured body, kept in memory up to `Body.captureLimit` bytes.
+/// A captured body, kept in memory up to `limit` bytes.
 public struct Body: Sendable, Hashable {
-    /// Per-body capture cap. Bytes past it are still forwarded, just not kept.
+    /// Default per-body capture cap. Bytes past the cap are still forwarded, just not kept.
     public static let captureLimit = 10 * 1024 * 1024
 
     public private(set) var data = Data()
@@ -86,11 +86,15 @@ public struct Body: Sendable, Hashable {
 
     public var isTruncated: Bool { totalSize > data.count }
 
-    public init() {}
+    private let limit: Int
+
+    public init(limit: Int = Body.captureLimit) {
+        self.limit = limit
+    }
 
     public mutating func append(_ bytes: some Collection<UInt8>) {
         totalSize += bytes.count
-        let room = Body.captureLimit - data.count
+        let room = limit - data.count
         guard room > 0 else { return }
         data.append(contentsOf: bytes.prefix(room))
     }

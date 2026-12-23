@@ -32,6 +32,7 @@ make open            # generate + open in Xcode
 make build           # Debug build into build.noindex
 make core-test       # SnifferCore package tests (swift test) — fast, no Xcode project
 make package-test    # all three packages (SnifferCore, SnifferRules, SnifferMCP)
+make ios-check       # SnifferCore and SnifferRules still build for iOS (a separate iOS app reuses them)
 make test            # package tests + app tests (Swift Testing)
 make run             # build + open "build.noindex/Build/Products/Debug/Sniffer Debug.app"
 make install         # Release build, ad-hoc signed, copied to /Applications/Sniffer.app

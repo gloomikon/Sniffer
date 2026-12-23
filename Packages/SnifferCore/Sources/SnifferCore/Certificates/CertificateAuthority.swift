@@ -39,9 +39,12 @@ public final class CertificateAuthority: Sendable {
         self.rootNIOCertificate = try NIOSSLCertificate(bytes: try Self.derBytes(rootCertificate), format: .der)
     }
 
-    /// A new self-signed root certificate for `key`.
-    public static func makeRootCertificate(key: Certificate.PrivateKey, now: Date = Date()) throws -> Certificate {
-        let machine = Host.current().localizedName ?? "Mac"
+    /// A new self-signed root certificate for `key`. `machine` tells apart the roots of several devices.
+    public static func makeRootCertificate(
+        key: Certificate.PrivateKey,
+        machine: String = defaultMachineName,
+        now: Date = Date()
+    ) throws -> Certificate {
         let name = try DistinguishedName {
             CommonName("Sniffer Root CA (\(machine))")
             OrganizationName("Sniffer")
@@ -64,6 +67,14 @@ public final class CertificateAuthority: Sendable {
             extensions: extensions,
             issuerPrivateKey: key
         )
+    }
+
+    public static var defaultMachineName: String {
+        #if os(macOS)
+        Host.current().localizedName ?? "Mac"
+        #else
+        "iPhone"
+        #endif
     }
 
     /// TLS server context presenting a leaf certificate for `host`, cached per host.

@@ -18,11 +18,6 @@ import NIOTLS
 /// CONNECT to any other host: opens a TCP connection to the target, answers `200`, then swaps the HTTP
 /// handlers for a byte glue.
 final class ProxyConnectionHandler {
-    /// Requests with a bigger body are refused with 413: the body is held in memory until sent.
-    static let maxForwardedRequestBody = 100 * 1024 * 1024
-    /// Responses held back for rule scripts above this size fail with 502.
-    static let maxBufferedResponseBody = 100 * 1024 * 1024
-
     private enum Name {
         static let encoder = "sniffer.http.encoder"
         static let decoder = "sniffer.http.decoder"
@@ -232,9 +227,11 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
 
         case .body(var buffer):
             guard case .readingRequest(var pending) = state else { return }
+            // Drop the state's reference while appending, or every chunk copies the whole body so far.
+            state = .idle
             pending.exchange.requestBody.append(buffer.readableBytesView)
-            if pending.exchange.requestBody.totalSize > Self.maxForwardedRequestBody {
-                respondError(.payloadTooLarge, message: "Sniffer forwards request bodies up to \(Self.maxForwardedRequestBody / 1024 / 1024) MB.", context: context)
+            if pending.exchange.requestBody.totalSize > server.limits.forwardedRequestBody {
+                respondError(.payloadTooLarge, message: "Sniffer forwards request bodies up to \(server.limits.forwardedRequestBody / 1024 / 1024) MB.", context: context)
                 return
             }
             if pending.body == nil {
@@ -366,6 +363,8 @@ extension ProxyConnectionHandler: ChannelDuplexHandler, RemovableChannelHandler 
             port: target.port
         )
         exchange.requestHeaders = head.headers.map { Header(name: $0.name, value: $0.value) }
+        exchange.requestBody = Body(limit: server.limits.capturedBody)
+        exchange.responseBody = Body(limit: server.limits.capturedBody)
         exchange.client = client
         state = .readingRequest(Pending(
             head: head,
@@ -525,7 +524,7 @@ extension ProxyConnectionHandler {
         pending.body = body
         pending.exchange.method = pending.head.method.rawValue
         pending.exchange.requestHeaders = request.headers
-        var captured = Body()
+        var captured = Body(limit: server.limits.capturedBody)
         captured.append(request.body)
         pending.exchange.requestBody = captured
         return true
@@ -559,7 +558,7 @@ extension ProxyConnectionHandler {
         }
         pending.exchange.statusCode = status
         pending.exchange.responseHeaders = headers.map { Header(name: $0.name, value: $0.value) }
-        var captured = Body()
+        var captured = Body(limit: server.limits.capturedBody)
         captured.append(response.body)
         pending.exchange.responseBody = captured
         pending.exchange.state = .completed
@@ -724,6 +723,8 @@ extension ProxyConnectionHandler {
             state = .forwarding(pending)
 
         case .body(var buffer):
+            // Drop the state's reference while appending, or every chunk copies the whole body so far.
+            state = .idle
             pending.exchange.responseBody.append(buffer.readableBytesView)
             pending.exchange.bytesDown += buffer.readableBytes
             if holdForHooks {
@@ -733,8 +734,8 @@ extension ProxyConnectionHandler {
                     pending.bufferedBody!.writeBuffer(&buffer)
                 }
                 state = .forwarding(pending)
-                if pending.bufferedBody!.readableBytes > Self.maxBufferedResponseBody {
-                    upstreamFailed("The response is too large for rule scripts (over \(Self.maxBufferedResponseBody / 1024 / 1024) MB)")
+                if pending.bufferedBody!.readableBytes > server.limits.bufferedResponseBody {
+                    upstreamFailed("The response is too large for rule scripts (over \(server.limits.bufferedResponseBody / 1024 / 1024) MB)")
                 }
                 return
             }

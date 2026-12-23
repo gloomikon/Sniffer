@@ -97,7 +97,7 @@ public final class RuleStore: Sendable {
 
     /// - Parameters:
     ///   - root: rules directory; created if missing.
-    ///   - watch: watch the directory for hand edits (FSEvents, ~200 ms debounce).
+    ///   - watch: watch the directory for hand edits (FSEvents, ~200 ms debounce). No effect on iOS.
     public init(root: URL, watch: Bool = true) throws {
         self.root = root.standardizedFileURL
         do {
@@ -837,6 +837,7 @@ public final class RuleStore: Sendable {
 
 // MARK: - FSEvents
 
+#if os(macOS)
 /// Watches a directory tree with FSEvents and calls `onChange` (debounced by the stream latency).
 private final class DirectoryWatcher: @unchecked Sendable {
     private let path: String
@@ -886,3 +887,11 @@ private final class DirectoryWatcher: @unchecked Sendable {
         }
     }
 }
+#else
+/// iOS has no FSEvents, so nothing is watched there: when another process changed the rules, call `reload()`.
+private final class DirectoryWatcher: Sendable {
+    init(path: String, onChange: @escaping @Sendable () -> Void) {}
+    func start() {}
+    func stop() {}
+}
+#endif

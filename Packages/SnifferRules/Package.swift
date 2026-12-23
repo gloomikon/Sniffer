@@ -5,7 +5,7 @@ import PackageDescription
 // JavaScriptCore script runtime. Only system frameworks, no third-party code.
 let package = Package(
     name: "SnifferRules",
-    platforms: [.macOS("26.0")],
+    platforms: [.macOS("26.0"), .iOS("26.0")],
     products: [
         .library(name: "SnifferRules", targets: ["SnifferRules"]),
     ],
@@ -14,7 +14,7 @@ let package = Package(
             name: "SnifferRules",
             linkerSettings: [
                 .linkedFramework("JavaScriptCore"),
-                .linkedFramework("CoreServices"),
+                .linkedFramework("CoreServices", .when(platforms: [.macOS])),
             ]
         ),
         .testTarget(

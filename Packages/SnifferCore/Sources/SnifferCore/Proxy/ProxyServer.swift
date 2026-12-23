@@ -21,6 +21,28 @@ public final class ProxyServer: Sendable {
     private let upstreamTrustRoots: NIOSSLTrustRoots
     private let upstreamTLS = Mutex<NIOSSLContext?>(nil)
     private let clientResolver: ClientResolver?
+    let limits: Limits
+
+    /// How much of each body stays in memory. The defaults suit a Mac; an iOS network extension gets about
+    /// 50 MB for the whole process and needs far smaller ones.
+    public struct Limits: Sendable {
+        /// Bytes of each body kept for display. The rest is still forwarded.
+        public var capturedBody: Int
+        /// Requests with a bigger body are refused with 413: the body is held in memory until sent.
+        public var forwardedRequestBody: Int
+        /// Responses held back for rule scripts above this size fail with 502.
+        public var bufferedResponseBody: Int
+
+        public init(
+            capturedBody: Int = Body.captureLimit,
+            forwardedRequestBody: Int = 100 * 1024 * 1024,
+            bufferedResponseBody: Int = 100 * 1024 * 1024
+        ) {
+            self.capturedBody = capturedBody
+            self.forwardedRequestBody = forwardedRequestBody
+            self.bufferedResponseBody = bufferedResponseBody
+        }
+    }
 
     /// What to decode inside CONNECT tunnels, and how to rewrite traffic. Changes apply to new connections.
     public struct Interception: Sendable {
@@ -76,9 +98,11 @@ public final class ProxyServer: Sendable {
         port: Int = ProxyServer.defaultPort,
         upstreamTrustRoots: NIOSSLTrustRoots = .default,
         resolvesClients: Bool = false,
+        limits: Limits = Limits(),
         sink: @escaping EventSink
     ) {
         self.clientResolver = resolvesClients ? ClientResolver() : nil
+        self.limits = limits
         self.port = port
         self.sink = sink
         self.upstreamTrustRoots = upstreamTrustRoots

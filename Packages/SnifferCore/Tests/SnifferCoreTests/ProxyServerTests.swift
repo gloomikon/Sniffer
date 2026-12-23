@@ -33,6 +33,26 @@ struct ProxyServerTests {
         }
     }
 
+    @Test func capturesOnlyUpToTheServersLimitButForwardsTheWholeBody() async throws {
+        try await withHarness(limits: .init(capturedBody: 1000)) { h in
+            let body = String(repeating: "a", count: 300_000) + "z"
+            let response = try await h.send("POST http://127.0.0.1:\(h.originPort)/hello HTTP/1.1\r\nHost: x\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)")
+            #expect(response.contains(body))
+            let exchange = try await h.waitForExchange { $0.state == .completed }
+            #expect(exchange.requestBody.data.count == 1000)
+            #expect(exchange.requestBody.totalSize == body.utf8.count)
+            #expect(exchange.responseBody.data.count == 1000)
+            #expect(exchange.responseBody.isTruncated)
+        }
+    }
+
+    @Test func refusesRequestBodiesOverTheServersLimit() async throws {
+        try await withHarness(limits: .init(forwardedRequestBody: 4)) { h in
+            let response = try await h.send("POST http://127.0.0.1:\(h.originPort)/hello HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nConnection: close\r\n\r\nabcde")
+            #expect(response.hasPrefix("HTTP/1.1 413"))
+        }
+    }
+
     @Test func servesPipelinedRequestsInOrder() async throws {
         try await withHarness { h in
             let first = "GET http://127.0.0.1:\(h.originPort)/one HTTP/1.1\r\nHost: x\r\n\r\n"
@@ -187,12 +207,12 @@ final class EventLog: Sendable {
     func add(_ exchange: Exchange) { items.withLock { $0.append(exchange) } }
 }
 
-func withHarness(_ body: (Harness) async throws -> Void) async throws {
+func withHarness(limits: ProxyServer.Limits = .init(), _ body: (Harness) async throws -> Void) async throws {
     let group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
     let origin = try await TestServers.origin(group: group)
     let echo = try await TestServers.echo(group: group)
     let events = EventLog()
-    let proxy = ProxyServer(port: 0) { events.add($0) }
+    let proxy = ProxyServer(port: 0, limits: limits) { events.add($0) }
     try await proxy.start()
     let harness = Harness(
         proxyPort: try #require(proxy.boundPort),
