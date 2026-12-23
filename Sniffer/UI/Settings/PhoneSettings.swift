@@ -23,7 +23,7 @@ struct PhoneSettings: View {
                                 .background(.white, in: .rect(cornerRadius: 12))
                                 .accessibilityLabel("Pairing QR code")
                         }
-                        Text("In Sniffer on your iPhone, open Settings, tap Connect to Mac and scan this code.")
+                        Text("Scan this code with the Camera on your iPhone, or in Sniffer there: Settings, Connect to Mac.")
                             .multilineTextAlignment(.center)
                         Text("Both must be on the same Wi-Fi. Don't share the code: it gives access to this link.")
                             .font(.callout)
