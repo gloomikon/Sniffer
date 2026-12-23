@@ -1,6 +1,7 @@
 import Crypto
 import Foundation
 import NIOSSL
+import Security
 import SwiftASN1
 import Synchronization
 import X509
@@ -67,6 +68,21 @@ public final class CertificateAuthority: Sendable {
             extensions: extensions,
             issuerPrivateKey: key
         )
+    }
+
+    /// Whether this device trusts certificates signed by this root. Slow: call off the main thread.
+    public func isTrustedBySystem() -> Bool {
+        let host = "trust-check.sniffer.invalid"
+        guard let leaf = try? issueLeaf(for: host),
+              let leafBytes = try? Self.derBytes(leaf), let rootBytes = try? Self.derBytes(rootCertificate),
+              let leafCertificate = SecCertificateCreateWithData(nil, Data(leafBytes) as CFData),
+              let root = SecCertificateCreateWithData(nil, Data(rootBytes) as CFData) else { return false }
+        var trust: SecTrust?
+        let policy = SecPolicyCreateSSL(true, host as CFString)
+        guard SecTrustCreateWithCertificates([leafCertificate, root] as CFArray, policy, &trust) == errSecSuccess,
+              let trust else { return false }
+        SecTrustSetNetworkFetchAllowed(trust, false)
+        return SecTrustEvaluateWithError(trust, nil)
     }
 
     public static var defaultMachineName: String {

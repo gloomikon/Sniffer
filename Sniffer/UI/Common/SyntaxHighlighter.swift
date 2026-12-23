@@ -1,4 +1,10 @@
+#if canImport(AppKit)
 import AppKit
+typealias SyntaxColor = NSColor
+#else
+import UIKit
+typealias SyntaxColor = UIColor
+#endif
 
 /// Languages `CodeTextView` can color.
 nonisolated enum SyntaxLanguage: Sendable {
@@ -20,16 +26,24 @@ nonisolated enum SyntaxHighlighter {
 
     enum Role { case key, string, number, literal, keyword, comment, punctuation }
 
-    static func color(for role: Role) -> NSColor {
+    static func color(for role: Role) -> SyntaxColor {
         switch role {
         case .key: keyColor
         case .string: stringColor
         case .number: numberColor
         case .literal, .keyword: keywordColor
         case .comment: commentColor
-        case .punctuation: .secondaryLabelColor
+        case .punctuation: secondaryText
         }
     }
+
+    #if canImport(AppKit)
+    private static let plainText = NSColor.labelColor
+    private static let secondaryText = NSColor.secondaryLabelColor
+    #else
+    private static let plainText = UIColor.label
+    private static let secondaryText = UIColor.secondaryLabel
+    #endif
 
     // Xcode-like palette, tuned for both appearances.
     private static let keyColor = dynamic(light: 0x0E5A8A, dark: 0x6BDFFF)
@@ -38,13 +52,22 @@ nonisolated enum SyntaxHighlighter {
     private static let keywordColor = dynamic(light: 0x9B2393, dark: 0xFC5FA3)
     private static let commentColor = dynamic(light: 0x5D6C79, dark: 0x7F8C98)
 
-    private static func dynamic(light: Int, dark: Int) -> NSColor {
-        func rgb(_ v: Int) -> NSColor {
-            NSColor(srgbRed: CGFloat((v >> 16) & 0xFF) / 255, green: CGFloat((v >> 8) & 0xFF) / 255, blue: CGFloat(v & 0xFF) / 255, alpha: 1)
+    private static func dynamic(light: Int, dark: Int) -> SyntaxColor {
+        func rgb(_ v: Int) -> SyntaxColor {
+            let red = CGFloat((v >> 16) & 0xFF) / 255, green = CGFloat((v >> 8) & 0xFF) / 255, blue = CGFloat(v & 0xFF) / 255
+            #if canImport(AppKit)
+            return NSColor(srgbRed: red, green: green, blue: blue, alpha: 1)
+            #else
+            return UIColor(red: red, green: green, blue: blue, alpha: 1)
+            #endif
         }
+        #if canImport(AppKit)
         return NSColor(name: nil) { appearance in
             appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? rgb(dark) : rgb(light)
         }
+        #else
+        return UIColor { $0.userInterfaceStyle == .dark ? rgb(dark) : rgb(light) }
+        #endif
     }
 
     /// Colors the whole storage. Always resets the foreground first (also when the text is too big to color),
@@ -53,7 +76,7 @@ nonisolated enum SyntaxHighlighter {
         let length = storage.length
         guard length > 0 else { return }
         storage.beginEditing()
-        storage.addAttribute(.foregroundColor, value: NSColor.labelColor, range: NSRange(location: 0, length: length))
+        storage.addAttribute(.foregroundColor, value: plainText, range: NSRange(location: 0, length: length))
         if let language, length <= maxLength {
             for (range, role) in tokens(language, in: storage.string as NSString) {
                 storage.addAttribute(.foregroundColor, value: color(for: role), range: range)
@@ -66,7 +89,11 @@ nonisolated enum SyntaxHighlighter {
     static func attributed(_ text: String, language: SyntaxLanguage) -> AttributedString {
         let storage = NSTextStorage(string: text)
         apply(language, to: storage)
+        #if canImport(AppKit)
         return (try? AttributedString(storage, including: \.appKit)) ?? AttributedString(text)
+        #else
+        return (try? AttributedString(storage, including: \.uiKit)) ?? AttributedString(text)
+        #endif
     }
 
     static func tokens(_ language: SyntaxLanguage, in text: NSString) -> [(NSRange, Role)] {

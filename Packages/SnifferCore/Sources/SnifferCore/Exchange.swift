@@ -92,6 +92,13 @@ public struct Body: Sendable, Hashable {
         self.limit = limit
     }
 
+    /// A body captured elsewhere (another process): `captured` is the kept start of `totalSize` bytes.
+    public init(captured: Data, totalSize: Int) {
+        limit = captured.count
+        data = captured
+        self.totalSize = totalSize
+    }
+
     public mutating func append(_ bytes: some Collection<UInt8>) {
         totalSize += bytes.count
         let room = limit - data.count
