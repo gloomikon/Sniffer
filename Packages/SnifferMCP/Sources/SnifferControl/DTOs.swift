@@ -182,6 +182,10 @@ public struct RuleDTO: Codable, Sendable, Hashable {
     public var script: ScriptPayload?
     /// Imported from an archive and not reviewed by the owner yet: it doesn't run, agents can't change it.
     public var awaitingReview: Bool?
+    /// Set for rules on the paired iPhone.
+    public var device: RuleDevice?
+    /// iPhone rules: whether the phone has this version yet, and what the owner must do.
+    public var delivery: String?
 
     public init(
         id: String, folder: String, name: String, enabled: Bool, kind: RuleKind, method: String? = nil,
@@ -214,14 +218,38 @@ public struct RuleFolderDTO: Codable, Sendable, Hashable {
     }
 }
 
+public struct PhoneStatusDTO: Codable, Sendable, Hashable {
+    public var name: String
+    public var connected: Bool
+    public var lastSeen: Date?
+    /// Agent edits the phone has not received yet.
+    public var waitingEdits: Int
+    /// Rules work only for these domains (`example.com`, `*.example.com`); the owner adds them on the phone.
+    public var decryptedDomains: [String]
+    /// Whether toggle_rule may turn iPhone rules on.
+    public var agentMayEnableRules: Bool
+
+    public init(name: String, connected: Bool, lastSeen: Date?, waitingEdits: Int, decryptedDomains: [String], agentMayEnableRules: Bool) {
+        self.agentMayEnableRules = agentMayEnableRules
+        self.name = name
+        self.connected = connected
+        self.lastSeen = lastSeen
+        self.waitingEdits = waitingEdits
+        self.decryptedDomains = decryptedDomains
+    }
+}
+
 /// Result of `list_rules`.
 public struct RulesListing: Codable, Sendable, Hashable {
     public var folders: [RuleFolderDTO]
     public var rules: [RuleDTO]
     /// Whether the owner lets agent-made rules be enabled from MCP.
     public var agentMayEnableRules: Bool
+    /// Set when an iPhone is paired.
+    public var iphone: PhoneStatusDTO?
 
-    public init(folders: [RuleFolderDTO], rules: [RuleDTO], agentMayEnableRules: Bool) {
+    public init(folders: [RuleFolderDTO], rules: [RuleDTO], agentMayEnableRules: Bool, iphone: PhoneStatusDTO? = nil) {
+        self.iphone = iphone
         self.folders = folders
         self.rules = rules
         self.agentMayEnableRules = agentMayEnableRules

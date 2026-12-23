@@ -14,6 +14,10 @@ struct SettingsView: View {
                 AgentSettings(model: model)
                     .frame(height: 600)
             }
+            Tab("iPhone", systemImage: "iphone") {
+                PhoneSettings(phone: model.phone, agentAccess: model.settings.mcpEnabled)
+                    .frame(height: 480)
+            }
         }
         .frame(width: 540)
     }
@@ -282,7 +286,7 @@ private struct CopyableSnippet: View {
     }
 }
 
-private struct StatusDotLabelStyle: LabelStyle {
+struct StatusDotLabelStyle: LabelStyle {
     let color: Color
 
     func makeBody(configuration: Configuration) -> some View {

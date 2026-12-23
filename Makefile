@@ -4,7 +4,7 @@ XCB = xcodebuild -project $(PROJECT) -scheme Sniffer -destination 'platform=macO
 
 # A hung NIO test would block `swift test` forever: every package run is capped.
 SWIFT_TEST = perl -e 'alarm 900; exec @ARGV' swift test
-PACKAGES = Packages/SnifferCore Packages/SnifferRules Packages/SnifferMCP
+PACKAGES = Packages/SnifferCore Packages/SnifferRules Packages/SnifferMCP Packages/SnifferLink
 
 .PHONY: doctor open generate build test core-test package-test ios-check run install
 
@@ -29,9 +29,9 @@ test: package-test generate
 package-test:
 	@for p in $(PACKAGES); do echo "== $$p"; (cd $$p && $(SWIFT_TEST)) || exit 1; done
 
-# The iOS app (separate repo) reuses these two packages: check they still build for iOS.
+# The iOS app (separate repo) reuses these packages: check they still build for iOS.
 ios-check:
-	@for p in SnifferCore SnifferRules; do echo "== $$p (iOS)"; (cd Packages/$$p && xcodebuild -quiet -scheme $$p -destination 'generic/platform=iOS' -derivedDataPath ../../$(DERIVED)/ios-$$p CODE_SIGNING_ALLOWED=NO build) || exit 1; done
+	@for p in SnifferCore SnifferRules SnifferLink; do echo "== $$p (iOS)"; (cd Packages/$$p && xcodebuild -quiet -scheme $$p -destination 'generic/platform=iOS' -derivedDataPath ../../$(DERIVED)/ios-$$p CODE_SIGNING_ALLOWED=NO build) || exit 1; done
 
 core-test:
 	cd Packages/SnifferCore && $(SWIFT_TEST)

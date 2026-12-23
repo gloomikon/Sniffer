@@ -62,6 +62,11 @@ private let headersProperty: JSONValue = [
 ]
 private let statusProperty: JSONValue = ["type": "integer", "minimum": 100, "maximum": 599, "description": "HTTP status code of the mocked response."]
 
+private let deviceProperty: JSONValue = [
+    "type": "string", "enum": ["mac", "iphone"], "default": "mac",
+    "description": "Where the rule runs: `mac` (Simulator and Mac apps) or `iphone` (the owner's paired iPhone). Use `iphone` for requests whose clientApp is an iPhone.",
+]
+
 private let safetyNote = """
 Rules created or edited by an agent are marked «agent» and start disabled; the owner turns them on in Sniffer \
 unless they allowed agents to enable rules. Secrets in returned data are masked as `•••• (masked, N chars)`.
@@ -75,7 +80,9 @@ enum Tools {
             name: ControlMethod.listRequests.rawValue,
             title: "List captured requests",
             description: """
-            List HTTP(S) exchanges captured by Sniffer (iOS Simulator and Mac apps), newest first. \
+            List HTTP(S) exchanges captured by Sniffer (iOS Simulator, Mac apps and the paired iPhone), newest first. \
+            iPhone traffic has clientApp `iPhone (paired)`: filter with app `paired`. A CONNECT item there is a domain that is still encrypted; \
+            to read or rewrite it, ask the owner to open the recording in Sniffer on the iPhone, tap the domain, tap Decrypt and record again. \
             Use it to find the request you need, then call get_request with its id. \
             Each item has id, method, url, host, status, durationMs, size, clientApp, ruleBadges (rules that touched it) and startedAt. \
             \(maskedNote)
@@ -113,6 +120,7 @@ enum Tools {
             description: """
             List Sniffer's rule folders and rules (Map Local mocks and JavaScript scripts) with their pattern, method, enabled state \
             and author (user or agent). `agentMayEnableRules` says whether toggle_rule may turn rules on. \
+            Rules with `device: iphone` are on the paired iPhone; `iphone` tells if it is connected, and `delivery` what is left to do. \
             Check here before creating a rule so you do not duplicate one. Secrets in rule bodies and headers are masked.
             """,
             inputSchema: objectSchema([:]),
@@ -133,6 +141,7 @@ enum Tools {
                 "pattern": string("URL pattern, e.g. `https://api.example.com/v1/subscription*`."),
                 "pattern_kind": patternKindProperty,
                 "method": methodProperty,
+                "device": deviceProperty,
                 "status": statusProperty,
                 "headers": headersProperty,
                 "body": string("Response body text (e.g. JSON). Set a matching Content-Type header."),
@@ -154,6 +163,7 @@ enum Tools {
                 "pattern": string("URL pattern, e.g. `https://api.example.com/v1/profile*`."),
                 "pattern_kind": patternKindProperty,
                 "method": methodProperty,
+                "device": deviceProperty,
                 "source": string("JavaScript source using the API from get_script_api."),
             ], required: ["folder", "name", "pattern", "source"]),
             readOnly: false, destructive: false,

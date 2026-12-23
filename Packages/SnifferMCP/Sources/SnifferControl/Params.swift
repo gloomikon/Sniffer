@@ -96,6 +96,12 @@ public struct GetRequestParams: Codable, Sendable, Hashable {
     }
 }
 
+/// Where a new rule goes: Sniffer on this Mac, or the owner's paired iPhone.
+public enum RuleDevice: String, Codable, Sendable, Hashable {
+    case mac
+    case iphone
+}
+
 public struct CreateMapLocalParams: Codable, Sendable, Hashable {
     public var folder: String
     public var name: String
@@ -105,13 +111,14 @@ public struct CreateMapLocalParams: Codable, Sendable, Hashable {
     public var status: Int
     public var headers: [HTTPHeader]
     public var body: String
+    public var device: RuleDevice
 
     enum CodingKeys: String, CodingKey {
-        case folder, name, pattern, method, status, headers, body
+        case device, folder, name, pattern, method, status, headers, body
         case patternKind = "pattern_kind"
     }
 
-    public init(folder: String, name: String, pattern: String, patternKind: PatternKind = .wildcard, method: String? = nil, status: Int, headers: [HTTPHeader] = [], body: String) {
+    public init(folder: String, name: String, pattern: String, patternKind: PatternKind = .wildcard, method: String? = nil, status: Int, headers: [HTTPHeader] = [], body: String, device: RuleDevice = .mac) {
         self.folder = folder
         self.name = name
         self.pattern = pattern
@@ -120,6 +127,7 @@ public struct CreateMapLocalParams: Codable, Sendable, Hashable {
         self.status = status
         self.headers = headers
         self.body = body
+        self.device = device
     }
 
     public init(from decoder: any Decoder) throws {
@@ -136,7 +144,8 @@ public struct CreateMapLocalParams: Codable, Sendable, Hashable {
             method: try container.decodeIfPresent(String.self, forKey: .method),
             status: status,
             headers: try container.decodeIfPresent([HTTPHeader].self, forKey: .headers) ?? [],
-            body: try container.decode(String.self, forKey: .body)
+            body: try container.decode(String.self, forKey: .body),
+            device: try container.decodeIfPresent(RuleDevice.self, forKey: .device) ?? .mac
         )
     }
 }
@@ -148,19 +157,21 @@ public struct CreateScriptParams: Codable, Sendable, Hashable {
     public var patternKind: PatternKind
     public var method: String?
     public var source: String
+    public var device: RuleDevice
 
     enum CodingKeys: String, CodingKey {
-        case folder, name, pattern, method, source
+        case device, folder, name, pattern, method, source
         case patternKind = "pattern_kind"
     }
 
-    public init(folder: String, name: String, pattern: String, patternKind: PatternKind = .wildcard, method: String? = nil, source: String) {
+    public init(folder: String, name: String, pattern: String, patternKind: PatternKind = .wildcard, method: String? = nil, source: String, device: RuleDevice = .mac) {
         self.folder = folder
         self.name = name
         self.pattern = pattern
         self.patternKind = patternKind
         self.method = method?.uppercased()
         self.source = source
+        self.device = device
     }
 
     public init(from decoder: any Decoder) throws {
@@ -171,7 +182,8 @@ public struct CreateScriptParams: Codable, Sendable, Hashable {
             pattern: try container.decodeNonEmpty(forKey: .pattern),
             patternKind: try container.decodeIfPresent(PatternKind.self, forKey: .patternKind) ?? .wildcard,
             method: try container.decodeIfPresent(String.self, forKey: .method),
-            source: try container.decodeNonEmpty(forKey: .source)
+            source: try container.decodeNonEmpty(forKey: .source),
+            device: try container.decodeIfPresent(RuleDevice.self, forKey: .device) ?? .mac
         )
     }
 }

@@ -33,6 +33,12 @@
 	<string>$(MARKETING_VERSION)</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_sniffer-link._tcp</string>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Lets your paired iPhone find Sniffer on this Mac and send it the traffic it captures.</string>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
 		<dict>

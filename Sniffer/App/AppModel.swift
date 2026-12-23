@@ -11,7 +11,8 @@ final class AppModel {
     let systemProxy = SystemProxyController()
     let settings = AppSettings()
     let mcp = MCPController()
-    @ObservationIgnored private lazy var mcpBridge = MCPBridge(store: capture.store, rules: rules, settings: settings)
+    let phone = PhoneLink(directory: AppPaths.support.appendingPathComponent("Phone", isDirectory: true))
+    @ObservationIgnored private lazy var mcpBridge = MCPBridge(store: capture.store, rules: rules, settings: settings, phone: phone)
 
     private var started = false
     /// Set when the last port change failed (the old port is back in use).
@@ -44,6 +45,7 @@ final class AppModel {
         started = true
         await capture.start(port: settings.port)
         applyMCP()
+        phone.start()
         // The certificate load can wait on a macOS Keychain prompt (after each rebuild): don't block the rest on it.
         async let certificate: Void = certificates.load()
         await systemProxy.refresh()
@@ -105,6 +107,7 @@ final class AppModel {
     func prepareForQuit() async {
         await systemProxy.disableForQuit()
         mcp.stop()
+        phone.stop()
         await capture.stop()
     }
 

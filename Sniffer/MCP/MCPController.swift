@@ -2,6 +2,7 @@ import Foundation
 import Observation
 import SnifferControl
 import SnifferCore
+import SnifferLink
 import SnifferRules
 
 /// Runs the control socket that `sniffer-mcp` talks to, only while the owner has MCP turned on.
@@ -42,8 +43,10 @@ final class MCPBridge {
     private let store: TrafficStore
     private let rules: RulesController
     private let settings: AppSettings
+    private let phone: PhoneLink
 
-    init(store: TrafficStore, rules: RulesController, settings: AppSettings) {
+    init(store: TrafficStore, rules: RulesController, settings: AppSettings, phone: PhoneLink) {
+        self.phone = phone
         self.store = store
         self.rules = rules
         self.settings = settings
@@ -60,29 +63,89 @@ final class MCPBridge {
 
     /// Newest first.
     func exchanges() -> [Exchange] {
-        store.exchanges.reversed()
+        let phoneTraffic = phone.trafficForAgents()
+        guard !phoneTraffic.isEmpty else { return store.exchanges.reversed() }
+        return (store.exchanges + phoneTraffic).sorted { $0.startedAt > $1.startedAt }
     }
 
     func exchange(id: Int) -> Exchange? {
-        store.exchange(id: id)
+        store.exchange(id: id) ?? phone.trafficForAgents().first { $0.id == id }
     }
 
-    /// Every name an agent rule has had this session: renaming or deleting the rule must not unmask
+    /// Every name an agent's script has had this session: renaming or deleting the rule must not unmask
     /// requests it touched under an older name.
-    private var agentRuleNamesSeen: Set<String> = []
+    private var agentScriptNamesSeen: Set<String> = []
 
-    func touchedByAgentRule(_ exchange: Exchange) -> Bool {
+    /// Map Local rules don't count: they answer with what the agent wrote and see nothing.
+    func touchedByAgentScript(_ exchange: Exchange) -> Bool {
+        if phone.isTouchedByAgent(exchange.id) { return true }
         if let snapshot = rules.store?.snapshot {
-            agentRuleNamesSeen.formUnion(snapshot.folders.flatMap(\.rules).filter { $0.createdBy == .agent }.map(\.name))
+            agentScriptNamesSeen.formUnion(snapshot.folders.flatMap(\.rules).filter { $0.createdBy == .agent && $0.kind == .script }.map(\.name))
         }
         guard !exchange.appliedRules.isEmpty else { return false }
-        return !agentRuleNamesSeen.isDisjoint(with: exchange.appliedRules)
+        return !agentScriptNamesSeen.isDisjoint(with: exchange.appliedRules)
     }
 
-    /// Call when an agent creates or renames a rule, so the name is remembered before any request uses it.
-    func rememberAgentRuleName(_ name: String) {
-        agentRuleNamesSeen.insert(name)
+    // MARK: iPhone
+
+    /// The Mac's copy of the rules on the paired phone.
+    var phoneRules: PhoneRules? { phone.isPaired ? phone.rules : nil }
+    var phoneMayEnableRules: Bool { phone.mayEnableRules }
+
+    func phoneRulesEdited() { phone.rulesEdited() }
+
+    func phoneStatus() -> PhoneStatusDTO? {
+        guard phone.isPaired else { return nil }
+        return PhoneStatusDTO(
+            name: phone.phoneName ?? "iPhone", connected: phone.status == .connected, lastSeen: phone.lastSeen,
+            waitingEdits: phone.rules?.waitingCount ?? 0, decryptedDomains: phone.decryptedDomains,
+            agentMayEnableRules: phone.mayEnableRules
+        )
     }
+
+    /// Where a phone rule stands, and what the owner has to do for it to work.
+    func delivery(of rule: Rule) -> String {
+        var parts: [String] = []
+        if let reason = phone.rules?.refusal(rule.id) { parts.append("The iPhone refused the last edit: \(reason)") }
+        if phone.rules?.isWaiting(rule.id) == true {
+            parts.append("Waiting for the iPhone: the owner must open Sniffer on it, on the same Wi-Fi.")
+        } else if !rule.enabled {
+            parts.append("On the iPhone, switched off: the owner turns it on in Sniffer, Rewrites.")
+        } else {
+            parts.append("On the iPhone and switched on.")
+        }
+        if let host = Self.host(of: rule), !phone.decryptedDomains.contains(where: { DecodePolicy.matches(host, pattern: $0) }) {
+            parts.append("It can't work yet: \(host) stays encrypted. The owner must add it in Sniffer on the iPhone: Settings, Domains.")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    /// The host a wildcard pattern names in full, nil when it doesn't.
+    static func host(of rule: Rule) -> String? {
+        guard rule.patternKind == .wildcard else { return nil }
+        let rest = rule.pattern.lowercased().split(separator: "://", maxSplits: 1).last.map(String.init) ?? ""
+        let host = rest.prefix { $0 != "/" && $0 != ":" && $0 != "?" }
+        return host.isEmpty || host.contains("*") || rule.pattern.lowercased().hasPrefix("http://") ? nil : String(host)
+    }
+
+    /// Call before an agent renames or deletes a rule.
+    func rememberAgentRule(_ rule: Rule) {
+        if rule.kind == .script { agentScriptNamesSeen.insert(rule.name) }
+    }
+
+    /// What an agent may know of a request while secrets are masked: a script could have copied them into the address,
+    /// encoded so that the masker misses them.
+    func forAgent(_ exchange: Exchange) -> Exchange {
+        guard touchedByAgentScript(exchange) else { return exchange }
+        var copy = exchange
+        copy.url = "withheld"
+        copy.host = "withheld"
+        if !["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "CONNECT"].contains(copy.method) { copy.method = "withheld" }
+        return copy
+    }
+
+    /// Newest first.
+    func exchangesForAgent() -> [Exchange] { exchanges().map(forAgent) }
 }
 
 /// The control methods. Called concurrently off the main actor; the agent is untrusted
@@ -96,7 +159,7 @@ nonisolated struct AppControlHandler: ControlHandler {
         switch known {
         case .listRequests:
             let p: ListRequestsParams = try decode(params)
-            let all = await bridge.exchanges()
+            let all = masker == nil ? await bridge.exchanges() : await bridge.exchangesForAgent()
             let summaries = all.lazy
                 .filter { Self.matches($0, p, masker: masker) }
                 .prefix(p.limit)
@@ -109,16 +172,17 @@ nonisolated struct AppControlHandler: ControlHandler {
             guard let exchange = await bridge.exchange(id: try Self.exchangeID(p.id)) else {
                 throw ControlError.notFound("No captured request \(p.id).")
             }
-            var detail = Self.detail(exchange, includeBodies: p.includeBodies, maxBodyBytes: p.maxBodyBytes, masker: masker)
+            let shown = masker == nil ? exchange : await bridge.forAgent(exchange)
+            var detail = Self.detail(shown, includeBodies: p.includeBodies, maxBodyBytes: p.maxBodyBytes, masker: masker)
             if let masker {
                 detail = masker.mask(detail)
                 // An agent script saw real values and could have copied them into unmasked fields.
-                if await bridge.touchedByAgentRule(exchange) {
+                if await bridge.touchedByAgentScript(exchange) {
                     detail.requestHeaders = []
                     detail.requestBody = nil
                     detail.responseHeaders = nil
                     detail.responseBody = nil
-                    detail.error = "Headers and bodies withheld: an agent-made rule changed this request. The owner can see it in Sniffer."
+                    detail.error = "Address, headers and bodies withheld: an agent-made script changed this request. The owner can see it in Sniffer."
                 }
             }
             return try JSONValue(encoding: detail)
@@ -129,57 +193,66 @@ nonisolated struct AppControlHandler: ControlHandler {
         case .createMapLocal:
             let p: CreateMapLocalParams = try decode(params)
             try Self.rejectMasked([p.name, p.pattern, p.body] + p.headers.map(\.value))
-            let store = try await ruleStore()
-            let folderID = try Self.folderID(named: p.folder, in: store)
             let rule = Rule(
                 name: p.name, enabled: false, kind: .mapLocal, method: p.method, pattern: p.pattern,
                 patternKind: Self.patternKind(p.patternKind), createdBy: .agent,
                 mapLocal: MapLocalConfig(status: p.status, headers: p.headers.map { RuleHeader(name: $0.name, value: $0.value) })
             )
-            let created = try store.createRule(rule, inFolder: folderID, content: Data(p.body.utf8))
-            return try JSONValue(encoding: try ruleDTO(created.id, store: store, masker: masker))
+            let id = try await change(on: p.device) { store in
+                try store.createRule(rule, inFolder: Self.folderID(named: p.folder, in: store), content: Data(p.body.utf8)).id
+            }
+            return try JSONValue(encoding: try await ruleDTO(id, masker: masker))
 
         case .createScript:
             let p: CreateScriptParams = try decode(params)
             try Self.rejectMasked([p.name, p.pattern, p.source])
-            let store = try await ruleStore()
-            let folderID = try Self.folderID(named: p.folder, in: store)
             let rule = Rule(
                 name: p.name, enabled: false, kind: .script, method: p.method, pattern: p.pattern,
                 patternKind: Self.patternKind(p.patternKind), createdBy: .agent
             )
-            let created = try store.createRule(rule, inFolder: folderID, content: Data(p.source.utf8))
-            return try JSONValue(encoding: try ruleDTO(created.id, store: store, masker: masker))
+            let id = try await change(on: p.device) { store in
+                try store.createRule(rule, inFolder: Self.folderID(named: p.folder, in: store), content: Data(p.source.utf8)).id
+            }
+            return try JSONValue(encoding: try await ruleDTO(id, masker: masker))
 
         case .updateRule:
             let p: UpdateRuleParams = try decode(params)
             // Keep the old name: requests the rule touched still carry it after a rename.
-            if let old = try? await ruleStore().snapshot.rule(id: p.id), old.createdBy == .agent {
-                await bridge.rememberAgentRuleName(old.name)
+            if let old = try? await ruleStore(having: p.id).0.snapshot.rule(id: p.id), old.createdBy == .agent {
+                await bridge.rememberAgentRule(old)
             }
             return try JSONValue(encoding: try await update(p, masker: masker))
 
         case .deleteRule:
             let p: RuleIDParams = try decode(params)
-            let store = try await ruleStore()
+            let (store, device) = try await ruleStore(having: p.id)
             let rule = try Self.agentRule(p.id, in: store)
-            await bridge.rememberAgentRuleName(rule.name)
-            try store.deleteRule(id: rule.id)
+            await bridge.rememberAgentRule(rule)
+            try await change(on: device) { store in
+                try store.deleteRule(id: rule.id)
+                return rule.id
+            }
             return try JSONValue(encoding: DeleteRuleResult(deleted: true))
 
         case .toggleRule:
             let p: ToggleRuleParams = try decode(params)
-            let store = try await ruleStore()
+            let (store, device) = try await ruleStore(having: p.id)
             if let rule = store.snapshot.rule(id: p.id), rule.needsReview {
                 throw ControlError.refused("\"\(rule.name)\" was imported from an archive and waits for the owner's review in Sniffer's Rules window.")
             }
             // Owner rules are read-only to agents, switching them off included.
             let rule = try Self.agentRule(p.id, in: store)
-            if p.enabled, await !bridge.agentMayEnableRules {
+            if p.enabled, device == .iphone, await !bridge.phoneMayEnableRules {
+                throw ControlError.refused("The owner hasn't allowed agents to enable rules on the iPhone. Ask them to turn \"\(rule.name)\" on in Sniffer on the iPhone, Rewrites.")
+            }
+            if p.enabled, device == .mac, await !bridge.agentMayEnableRules {
                 throw ControlError.refused("The owner hasn't allowed agents to enable rules. Ask them to turn \"\(rule.name)\" on in Sniffer's Rules window.")
             }
-            try store.setRuleEnabled(id: p.id, p.enabled)
-            return try JSONValue(encoding: try ruleDTO(p.id, store: store, masker: masker))
+            try await change(on: device) { store in
+                try store.setRuleEnabled(id: p.id, p.enabled)
+                return p.id
+            }
+            return try JSONValue(encoding: try await ruleDTO(p.id, masker: masker))
 
         case .testScript:
             let p: TestScriptParams = try decode(params)
@@ -189,6 +262,9 @@ nonisolated struct AppControlHandler: ControlHandler {
             }
             var request = RulesInterceptor.ruleRequest(exchange)
             var response = RulesInterceptor.ruleResponse(exchange)
+            if masker != nil, await bridge.touchedByAgentScript(exchange) {
+                throw ControlError.refused("An agent-made script changed this request, so its contents are withheld. Test on a request without rule badges.")
+            }
             if let masker {
                 // The script must never see (and echo back) the real secrets.
                 request = Self.masked(request, masker)
@@ -210,25 +286,68 @@ nonisolated struct AppControlHandler: ControlHandler {
         return store
     }
 
-    private func listing(masker: SecretMasker?) async throws -> RulesListing {
-        let store = try await ruleStore()
-        let snapshot = store.snapshot
-        let folders = snapshot.folders.map { RuleFolderDTO(name: $0.name, enabled: $0.enabled, ruleCount: $0.rules.count) }
-        let rules = snapshot.folders.flatMap { folder in
-            folder.rules.map { Self.dto($0, folder: folder, store: store, masker: masker) }
+    private func ruleStore(on device: RuleDevice) async throws -> RuleStore {
+        guard device == .iphone else { return try await ruleStore() }
+        guard let phone = await bridge.phoneRules else {
+            throw ControlError.refused("No iPhone is paired. The owner pairs one in Sniffer on the Mac: Settings, iPhone.")
         }
-        return RulesListing(folders: folders, rules: rules, agentMayEnableRules: await bridge.agentMayEnableRules)
+        return phone.store
     }
 
-    private func ruleDTO(_ id: String, store: RuleStore, masker: SecretMasker?) throws -> RuleDTO {
+    /// Runs one rule edit and returns the rule's id. Edits for the iPhone are recorded and sent to it.
+    @discardableResult
+    private func change(on device: RuleDevice, _ body: (RuleStore) throws -> String) async throws -> String {
+        guard device == .iphone, let phone = await bridge.phoneRules else { return try body(try await ruleStore(on: device)) }
+        let id = try phone.change(body)
+        await bridge.phoneRulesEdited()
+        return id
+    }
+
+    /// The store a rule is in; the Mac's when it's in none, whose "not found" the caller reports.
+    private func ruleStore(having id: String) async throws -> (RuleStore, RuleDevice) {
+        if let phone = await bridge.phoneRules, phone.store.snapshot.rule(id: id) != nil { return (phone.store, .iphone) }
+        return (try await ruleStore(), .mac)
+    }
+
+    private func listing(masker: SecretMasker?) async throws -> RulesListing {
+        var folders: [RuleFolderDTO] = []
+        var rules: [RuleDTO] = []
+        for (store, device) in [(try await ruleStore(), RuleDevice.mac), (await bridge.phoneRules?.store, .iphone)] {
+            guard let store else { continue }
+            for folder in store.snapshot.folders {
+                folders.append(RuleFolderDTO(name: folder.name, enabled: folder.enabled, ruleCount: folder.rules.count))
+                for rule in folder.rules { rules.append(await dto(rule, folder: folder, store: store, device: device, masker: masker)) }
+            }
+        }
+        return RulesListing(folders: folders, rules: rules, agentMayEnableRules: await bridge.agentMayEnableRules,
+                            iphone: await bridge.phoneStatus())
+    }
+
+    private func ruleDTO(_ id: String, masker: SecretMasker?) async throws -> RuleDTO {
+        let (store, device) = try await ruleStore(having: id)
         let snapshot = store.snapshot
         guard let rule = snapshot.rule(id: id), let folderID = snapshot.folderID(ofRule: id),
               let folder = snapshot.folder(id: folderID) else { throw ControlError.notFound("No rule \(id).") }
-        return Self.dto(rule, folder: folder, store: store, masker: masker)
+        return await dto(rule, folder: folder, store: store, device: device, masker: masker)
+    }
+
+    private func dto(_ rule: Rule, folder: RuleFolder, store: RuleStore, device: RuleDevice, masker: SecretMasker?) async -> RuleDTO {
+        var dto = Self.dto(rule, folder: folder, store: store, masker: masker)
+        if device == .iphone {
+            dto.device = .iphone
+            dto.delivery = await bridge.delivery(of: rule)
+        }
+        return dto
     }
 
     private func update(_ p: UpdateRuleParams, masker: SecretMasker?) async throws -> RuleDTO {
-        let store = try await ruleStore()
+        let (_, device) = try await ruleStore(having: p.id)
+        let mayEnable = device == .iphone ? await bridge.phoneMayEnableRules : await bridge.agentMayEnableRules
+        let id = try await change(on: device) { try Self.apply(p, to: $0, mayEnable: mayEnable) }
+        return try await ruleDTO(id, masker: masker)
+    }
+
+    private static func apply(_ p: UpdateRuleParams, to store: RuleStore, mayEnable: Bool) throws -> String {
         var rule = try Self.agentRule(p.id, in: store)
         try Self.rejectMasked([p.name, p.pattern, p.body, p.source].compactMap { $0 } + (p.headers ?? []).map(\.value))
         var content: Data?
@@ -256,24 +375,16 @@ nonisolated struct AppControlHandler: ControlHandler {
         case .mapRemote, .block:
             throw ControlError.refused("Agents can't change \(rule.kind.title) rules; ask the owner to edit \"\(rule.name)\" in Sniffer.")
         }
-        if behaviourChanged, rule.enabled, await !bridge.agentMayEnableRules {
-            rule.enabled = false
-        }
+        if behaviourChanged, !mayEnable { rule.enabled = false }
         if let folderName = p.folder, store.snapshot.folderID(ofRule: rule.id).flatMap({ store.snapshot.folder(id: $0)?.name }) != folderName {
-            // Moving between folders = create in the new one, delete the old.
-            let target = try Self.folderID(named: folderName, in: store)
-            let data = content ?? store.content(ofRule: rule.id)
-            var moved = rule
-            moved.id = UUID().uuidString
-            if await !bridge.agentMayEnableRules { moved.enabled = false }
-            moved.mapLocal?.bodyFile = nil
-            moved.script = nil
-            let created = try store.createRule(moved, inFolder: target, content: data)
-            try store.deleteRule(id: rule.id)
-            return try ruleDTO(created.id, store: store, masker: masker)
+            // Off before the move: the new folder may be switched on.
+            if !mayEnable { rule.enabled = false }
+            _ = try store.updateRule(rule, content: content)
+            try store.moveRule(id: rule.id, toFolder: try Self.folderID(named: folderName, in: store))
+        } else {
+            _ = try store.updateRule(rule, content: content)
         }
-        _ = try store.updateRule(rule, content: content)
-        return try ruleDTO(rule.id, store: store, masker: masker)
+        return rule.id
     }
 
     /// The agent may only change rules it made.

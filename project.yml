@@ -15,6 +15,8 @@ packages:
     path: Packages/SnifferRules
   SnifferMCP:
     path: Packages/SnifferMCP
+  SnifferLink:
+    path: Packages/SnifferLink
 settings:
   base:
     # Ad-hoc signing: the app must build and install on Macs without an Apple account.
@@ -51,6 +53,8 @@ targets:
         product: SnifferRules
       - package: SnifferMCP
         product: SnifferControl
+      - package: SnifferLink
+        product: SnifferLink
       # Stdio MCP server for coding agents: `claude mcp add sniffer -- <app>/Contents/MacOS/sniffer-mcp`.
       - target: sniffer-mcp
         embed: true
@@ -81,6 +85,8 @@ targets:
       properties:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSLocalNetworkUsageDescription: Lets your paired iPhone find Sniffer on this Mac and send it the traffic it captures.
+        NSBonjourServices: [_sniffer-link._tcp]
         UTExportedTypeDeclarations:
           - UTTypeIdentifier: com.gloomikon.sniffer.rules
             UTTypeDescription: Sniffer Rules

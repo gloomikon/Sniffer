@@ -103,6 +103,9 @@ the agent finds the request, writes a rule, tests it on the captured response, a
 Whatever the agent reads goes to its model provider. By default tokens, cookies, secret-looking fields, public IP
 addresses and signed URL paths are masked; rules the agent creates start disabled, and it can't change rules you made.
 
+Masking protects what goes through these tools. An agent that can also run shell commands as you can read files as you,
+including the iPhone pairing key.
+
 ## Limits
 
 - Traffic with no app shown («System process») comes from macOS services running as root, which Sniffer can't attribute.
@@ -111,12 +114,13 @@ addresses and signed URL paths are masked; rules the agent creates start disable
 
 ## How it's built
 
-SwiftUI + AppKit app, a SwiftNIO proxy core, a JavaScriptCore rule engine and an MCP server, as three local Swift packages:
+SwiftUI + AppKit app, a SwiftNIO proxy core, a JavaScriptCore rule engine and an MCP server, as local Swift packages:
 
 ```
 Packages/SnifferCore    proxy, TLS interception, certificates
 Packages/SnifferRules   rule store, matching, scripts
 Packages/SnifferMCP     control socket + stdio MCP server
+Packages/SnifferLink    encrypted link to Sniffer on an iPhone
 SnifferHelper           root launch daemon that sets and restores the system proxy
 ```
 

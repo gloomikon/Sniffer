@@ -16,6 +16,7 @@ Scope: `docs/features.md`. Implementation plan and milestones: `docs/plan.md`.
 - System proxy on/off: a root launch daemon installed from the app with one admin password prompt (no SMAppService: it needs Apple signing). Always restore the previous proxy settings, including bypass domains, on stop, on quit, when the app's connection drops, and at next launch after a crash.
 - **No Apple account required.** Builds are ad-hoc signed (`CODE_SIGN_IDENTITY=-`, no team), installed with `make install` from source. Nothing may require a team ID, provisioning profile, Developer ID or notarization.
 - No backend, no analytics. Captured traffic stays local (may contain tokens).
+- iPhone link (`Packages/SnifferLink`, `Sniffer/Phone`): the Mac listens on the local network only after the owner pairs an iPhone. TLS 1.2 with a pre-shared key from the QR code; the key is a 0600 file. Phone traffic is kept in memory only and reaches agents through the same MCP tools and masking.
 - XcodeGen: `project.yml` is the source of truth; `Sniffer.xcodeproj` is generated and not in git.
 - Bundle ID `com.gloomikon.sniffer` (Debug: `com.gloomikon.sniffer.debug`).
 
@@ -31,8 +32,8 @@ make generate        # xcodegen generate (project.yml is the source of truth)
 make open            # generate + open in Xcode
 make build           # Debug build into build.noindex
 make core-test       # SnifferCore package tests (swift test) — fast, no Xcode project
-make package-test    # all three packages (SnifferCore, SnifferRules, SnifferMCP)
-make ios-check       # SnifferCore and SnifferRules still build for iOS (a separate iOS app reuses them)
+make package-test    # all packages (SnifferCore, SnifferRules, SnifferMCP, SnifferLink)
+make ios-check       # SnifferCore, SnifferRules and SnifferLink still build for iOS (a separate iOS app reuses them)
 make test            # package tests + app tests (Swift Testing)
 make run             # build + open "build.noindex/Build/Products/Debug/Sniffer Debug.app"
 make install         # Release build, ad-hoc signed, copied to /Applications/Sniffer.app
