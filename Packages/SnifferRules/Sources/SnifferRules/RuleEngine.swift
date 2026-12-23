@@ -25,7 +25,8 @@ public final class RuleEngine: Sendable {
     private let breakers = Mutex<[String: Breaker]>([:])
     /// Problems reported once per key (regex timeouts, scripts unavailable).
     private let reportedOnce = Mutex<Set<String>>([])
-    private let bodyReader = BodyFileReader()
+    private let bodyReader: BodyFileReader
+    private let maxScriptBody: Int
     private let logBroadcaster = Broadcaster<RuleLogEntry>()
     private let onLog: (@Sendable (RuleLogEntry) -> Void)?
     private let scriptTimeLimit: Double
@@ -52,9 +53,21 @@ public final class RuleEngine: Sendable {
     /// - Parameters:
     ///   - store: source of rules; always reads its latest snapshot.
     ///   - scriptTimeLimit: CPU time limit per script call, in seconds.
+    ///   - maxScriptBody: messages with a bigger body skip scripts (a warning goes to the log). A script holds
+    ///     several copies of a body, which matters where memory is limited.
+    ///   - bodyCache: bytes of Map Local files kept in memory.
     ///   - onLog: optional synchronous log callback (in addition to `logs()`).
-    public convenience init(store: RuleStore, scriptTimeLimit: Double = 1.0, onLog: (@Sendable (RuleLogEntry) -> Void)? = nil) {
-        self.init(snapshotProvider: { store.snapshot }, scriptTimeLimit: scriptTimeLimit, onLog: onLog)
+    public convenience init(
+        store: RuleStore,
+        scriptTimeLimit: Double = 1.0,
+        maxScriptBody: Int = .max,
+        bodyCache: Int? = nil,
+        onLog: (@Sendable (RuleLogEntry) -> Void)? = nil
+    ) {
+        self.init(
+            snapshotProvider: { store.snapshot }, scriptTimeLimit: scriptTimeLimit,
+            maxScriptBody: maxScriptBody, bodyCache: bodyCache, onLog: onLog
+        )
     }
 
     /// - Parameter scriptsAllowed: scripts run only when JavaScriptCore's time limit is available;
@@ -62,11 +75,15 @@ public final class RuleEngine: Sendable {
     init(
         snapshotProvider: @escaping @Sendable () -> RuleSnapshot,
         scriptTimeLimit: Double = 1.0,
+        maxScriptBody: Int = .max,
+        bodyCache: Int? = nil,
         scriptsAllowed: Bool = ScriptTimeLimit.isAvailable,
         onLog: (@Sendable (RuleLogEntry) -> Void)? = nil
     ) {
         self.snapshotProvider = snapshotProvider
         self.scriptTimeLimit = scriptTimeLimit
+        self.maxScriptBody = maxScriptBody
+        self.bodyReader = BodyFileReader(maxCacheBytes: bodyCache ?? BodyFileReader.defaultCacheBytes)
         self.scriptsAllowed = scriptsAllowed
         self.onLog = onLog
     }
@@ -115,7 +132,7 @@ public final class RuleEngine: Sendable {
         // 3. Scripts, in order; each sees the request as earlier scripts left it.
         for active in snapshot.active where active.rule.kind == .script && matches(active, request) {
             let rule = active.rule
-            guard let host = host(for: active, in: snapshot) else { continue }
+            guard fitsScript(request.body, rule), let host = host(for: active, in: snapshot) else { continue }
             let load = await host.loadHooks()
             guard let loaded = load.hooks else {
                 scriptError(rule, load.error ?? "Script failed to load")
@@ -269,6 +286,7 @@ public final class RuleEngine: Sendable {
         for id in hooks {
             // Rules switched off or deleted since the request went out are skipped.
             guard let active = snapshot.activeByID[id], active.rule.kind == .script,
+                  fitsScript(request.body, active.rule), fitsScript(response.body, active.rule),
                   let host = host(for: active, in: snapshot) else { continue }
             let load = await host.loadHooks()
             guard let loaded = load.hooks else {
@@ -292,6 +310,12 @@ public final class RuleEngine: Sendable {
             }
         }
         return (response, applied)
+    }
+
+    private func fitsScript(_ body: Data, _ rule: Rule) -> Bool {
+        if body.count <= maxScriptBody { return true }
+        emit(rule, .warning, "Skipped: the body is \(body.count) bytes, over the \(maxScriptBody) byte limit for scripts")
+        return false
     }
 
     // MARK: Tools

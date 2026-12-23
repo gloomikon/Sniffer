@@ -7,7 +7,7 @@ import SnifferCore
 final class AppModel {
     let capture = CaptureController()
     let certificates = CertificateController()
-    let rules = RulesController()
+    let rules = RulesController(root: AppPaths.rules)
     let systemProxy = SystemProxyController()
     let settings = AppSettings()
     let mcp = MCPController()

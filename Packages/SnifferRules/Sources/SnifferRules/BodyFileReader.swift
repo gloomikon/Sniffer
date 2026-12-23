@@ -13,7 +13,8 @@ import Synchronization
 final class BodyFileReader: Sendable {
     static let maxSize = 50 * 1024 * 1024
     /// Total cached bytes; the cache is emptied when a new entry would exceed it.
-    static let maxCacheBytes = 100 * 1024 * 1024
+    static let defaultCacheBytes = 100 * 1024 * 1024
+    private let maxCacheBytes: Int
 
     enum Failure: Error, Equatable {
         case missing
@@ -51,7 +52,7 @@ final class BodyFileReader: Sendable {
 
     private let cache = Mutex(Cache())
 
-    init() {}
+    init(maxCacheBytes: Int = defaultCacheBytes) { self.maxCacheBytes = maxCacheBytes }
 
     func read(_ url: URL, inside dir: URL) -> Result<Data, Failure> {
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
@@ -104,7 +105,8 @@ final class BodyFileReader: Sendable {
 
         cache.withLock { cache in
             if let old = cache.entries[realFile] { cache.bytes -= old.data.count }
-            if cache.bytes + data.count > Self.maxCacheBytes {
+            guard data.count <= maxCacheBytes else { return }
+            if cache.bytes + data.count > maxCacheBytes {
                 cache.entries.removeAll()
                 cache.bytes = 0
             }

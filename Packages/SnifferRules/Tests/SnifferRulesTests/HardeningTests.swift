@@ -305,6 +305,33 @@ import Testing
         #expect(test.error?.contains("Scripts are disabled") == true)
     }
 
+    @Test func bigBodiesSkipScripts() async throws {
+        let f = try Fixture()
+        let rule = try f.addScript("""
+        function onRequest(req) { req.headers["x"] = "1"; }
+        function onResponse(req, res) { res.status = 201; }
+        """, pattern: "a.com/*")
+        let engine = RuleEngine(store: f.store, maxScriptBody: 10, onLog: f.logs.callback())
+        let small = RuleRequest(method: "POST", url: "https://a.com/x", body: Data(count: 10))
+        guard case .forward(let changed, let hooks, _) = await engine.handleRequest(small) else { Issue.record("forward"); return }
+        #expect(changed.header("x") == "1")
+        #expect(hooks == [rule.id])
+        #expect(await engine.handleResponse(small, RuleResponse(status: 200, body: Data(count: 10)), hooks: hooks).0.status == 201)
+        #expect(await engine.handleResponse(small, RuleResponse(status: 200, body: Data(count: 11)), hooks: hooks).0.status == 200)
+        let big = RuleRequest(method: "POST", url: "https://a.com/x", body: Data(count: 11))
+        #expect(await engine.handleRequest(big) == .forward(big, responseHooks: [], applied: []))
+    }
+
+    @Test func bodyCacheStaysWithinItsLimit() async throws {
+        let f = try Fixture()
+        try f.addMapLocal(pattern: "a.com/*", body: "longer than the cache")
+        let engine = RuleEngine(store: f.store, bodyCache: 4)
+        for _ in 0..<2 {
+            guard case .respond(let response, _) = await engine.handleRequest(get("https://a.com/x")) else { Issue.record("respond"); return }
+            #expect(String(decoding: response.body, as: UTF8.self) == "longer than the cache")
+        }
+    }
+
     @Test func stateOfDisabledRulesIsKept() async throws {
         let f = try Fixture()
         let counter = try f.addScript("""
